@@ -29,7 +29,7 @@ class TransferService
         $data = $this->client->post(
             'transfer',
             $receiver->toArray(),
-            validator: static function (array $payload) use ($receiver, &$response): void {
+            validator: static function (#[\SensitiveParameter] array $payload) use ($receiver, &$response): void {
                 $transfer = is_array($payload['transfer'] ?? null) ? $payload['transfer'] : [];
                 $candidate = new TransferResponse(
                     transfer: $transfer,
@@ -61,6 +61,7 @@ class TransferService
                 $returnedReceiver = $candidate->receiver();
                 if (
                     $returnedReceiver === null
+                    || !Guard::isValidPhoneNumber($returnedReceiver)
                     || Guard::normalizePhone($returnedReceiver) !== Guard::normalizePhone($receiver->receiver)
                 ) {
                     throw new MoncashRequestException(
@@ -69,18 +70,11 @@ class TransferService
                     );
                 }
 
-                if (array_key_exists('reference', $transfer) && $transfer['reference'] !== null) {
-                    $rawReference = $transfer['reference'];
-
-                    if (
-                        (!is_string($rawReference) && !is_int($rawReference))
-                        || trim((string) $rawReference) !== $receiver->reference
-                    ) {
-                        throw new MoncashRequestException(
-                            'MonCash Transfert response reference did not match the requested reference.',
-                            context: ResponseContext::redact($payload),
-                        );
-                    }
+                if ($candidate->reference() !== $receiver->reference) {
+                    throw new MoncashRequestException(
+                        'MonCash Transfert response reference did not match the requested reference.',
+                        context: ResponseContext::redact($payload),
+                    );
                 }
 
                 $response = $candidate;

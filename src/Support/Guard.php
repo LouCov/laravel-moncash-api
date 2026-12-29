@@ -14,12 +14,16 @@ final class Guard
     /**
      * Validate an identifier (order id, transaction id, reference...) that
      * will be sent to the gateway: non-empty, bounded length, no control
-     * characters. The value itself is never altered.
+     * characters or surrounding whitespace. The value itself is never altered.
      */
     public static function identifier(string $value, string $label, int $maxLength = self::IDENTIFIER_MAX_LENGTH): string
     {
         if (trim($value) === '') {
             throw new InvalidArgumentException("$label cannot be empty.");
+        }
+
+        if (trim($value) !== $value) {
+            throw new InvalidArgumentException("$label cannot have leading or trailing whitespace.");
         }
 
         if (strlen($value) > $maxLength) {
@@ -33,6 +37,20 @@ final class Guard
         return $value;
     }
 
+    /** Preserve identifiers exactly, including leading zeroes, when verifying a gateway response. */
+    public static function responseIdentifier(mixed $value): ?string
+    {
+        if (!is_string($value) && !is_int($value)) {
+            return null;
+        }
+
+        try {
+            return self::identifier((string) $value, 'Gateway identifier');
+        } catch (InvalidArgumentException) {
+            return null;
+        }
+    }
+
     /**
      * Validate a MonCash account phone number (digits with optional `+`,
      * spaces, hyphens or parentheses; 8 to 15 digits total per E.164 / local
@@ -42,7 +60,7 @@ final class Guard
     {
         self::identifier($value, $label, 32);
 
-        if (preg_match('/^\+?[0-9][0-9 \-()]{6,30}$/', trim($value)) !== 1) {
+        if (preg_match('/^\+?[0-9][0-9 \-()]{6,30}$/', $value) !== 1) {
             throw new InvalidArgumentException("$label must be a valid phone number.");
         }
 
@@ -54,6 +72,17 @@ final class Guard
         }
 
         return $value;
+    }
+
+    public static function isValidPhoneNumber(string $value): bool
+    {
+        try {
+            self::phoneNumber($value);
+
+            return true;
+        } catch (InvalidArgumentException) {
+            return false;
+        }
     }
 
     /**

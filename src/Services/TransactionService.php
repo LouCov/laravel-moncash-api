@@ -26,14 +26,14 @@ class TransactionService
     {
         Guard::identifier($transactionId, 'Transaction id');
 
-        return $this->fetch('retrieve_transaction', ['transactionId' => $transactionId], 'transaction_id', trim($transactionId));
+        return $this->fetch('retrieve_transaction', ['transactionId' => $transactionId], 'transaction_id', $transactionId);
     }
 
     public function findByOrderId(string $orderId): TransactionResponse
     {
         Guard::identifier($orderId, 'Order id');
 
-        return $this->fetch('retrieve_order', ['orderId' => $orderId], 'reference', trim($orderId));
+        return $this->fetch('retrieve_order', ['orderId' => $orderId], 'reference', $orderId);
     }
 
     /**
@@ -46,7 +46,7 @@ class TransactionService
         $data = $this->client->post(
             $pathKey,
             $payload,
-            validator: static function (array $body) use ($expectedField, $expectedValue, &$response): void {
+            validator: static function (#[\SensitiveParameter] array $body) use ($expectedField, $expectedValue, &$response): void {
                 $payment = $body['payment'] ?? null;
 
                 if (!is_array($payment)) {
@@ -64,6 +64,35 @@ class TransactionService
                 if ($candidate->transactionId() === null && $candidate->reference() === null) {
                     throw new MoncashRequestException(
                         'MonCash RetrievePayment response did not contain valid payment identifiers.',
+                        context: ResponseContext::redact($body),
+                    );
+                }
+
+                if ($candidate->message() === null) {
+                    throw new MoncashRequestException(
+                        'MonCash RetrievePayment response did not contain a valid payment status message.',
+                        context: ResponseContext::redact($body),
+                    );
+                }
+
+                if (array_key_exists('cost', $payment) && $payment['cost'] !== null && $candidate->cost() === null) {
+                    throw new MoncashRequestException(
+                        'MonCash RetrievePayment response contained an invalid payment cost.',
+                        context: ResponseContext::redact($body),
+                    );
+                }
+
+                if (
+                    strtolower($candidate->message()) === 'successful'
+                    && (
+                        $candidate->transactionId() === null
+                        || $candidate->reference() === null
+                        || $candidate->cost() === null
+                        || $candidate->cost() <= 0
+                    )
+                ) {
+                    throw new MoncashRequestException(
+                        'MonCash RetrievePayment response reported a successful payment with incomplete or invalid payment details.',
                         context: ResponseContext::redact($body),
                     );
                 }

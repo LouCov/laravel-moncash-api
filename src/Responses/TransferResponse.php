@@ -28,7 +28,7 @@ final class TransferResponse
 
     public function transactionId(): ?string
     {
-        return self::nonEmptyString($this->transfer['transaction_id'] ?? null);
+        return Guard::responseIdentifier($this->transfer['transaction_id'] ?? null);
     }
 
     public function amount(): ?int
@@ -47,8 +47,7 @@ final class TransferResponse
      */
     public function reference(): ?string
     {
-        return self::nonEmptyString($this->transfer['reference'] ?? null)
-            ?? self::nonEmptyString($this->sentReference);
+        return Guard::responseIdentifier($this->transfer['reference'] ?? $this->sentReference);
     }
 
     public function message(): ?string

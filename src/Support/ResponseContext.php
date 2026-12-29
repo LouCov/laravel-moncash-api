@@ -36,6 +36,37 @@ final class ResponseContext
         'authorization',
     ];
 
+    private const COMPACT_SENSITIVE_KEYS = [
+        'accesstoken',
+        'refreshtoken',
+        'idtoken',
+        'paymenttoken',
+        'token',
+        'clientid',
+        'clientsecret',
+        'businesskey',
+        'apikey',
+        'privatekey',
+        'secret',
+        'secretkey',
+        'password',
+        'authorization',
+    ];
+
+    private const SENSITIVE_KEY_SUFFIXES = [
+        '_token',
+        '_secret',
+        '_secret_key',
+        '_api_key',
+        '_private_key',
+        '_business_key',
+        '_client_id',
+        '_client_secret',
+        '_password',
+    ];
+
+    private const SECRET_KEY_PATTERN = '(?:[A-Za-z0-9]+[-_])*(?:access[-_]?token|refresh[-_]?token|id[-_]?token|payment[-_]?token|client[-_]?id|client[-_]?secret|business[-_]?key|api[-_]?key|private[-_]?key|secret[-_]?key|secret|token|password|authorization)';
+
     private const PHONE_KEYS = [
         'payer',
         'receiver',
@@ -47,7 +78,7 @@ final class ResponseContext
     /**
      * @return array<string, mixed>
      */
-    public static function fromResponse(Response $response): array
+    public static function fromResponse(#[\SensitiveParameter] Response $response): array
     {
         $decoded = json_decode($response->body(), true);
 
@@ -57,7 +88,7 @@ final class ResponseContext
 
         return [
             'http_status'  => $response->status(),
-            'content_type' => $response->header('Content-Type') ?: null,
+            'content_type' => self::sanitizeText($response->header('Content-Type')) ?: null,
             'body_excerpt' => self::excerpt($response->body()),
         ];
     }
@@ -66,13 +97,13 @@ final class ResponseContext
      * @param  array<array-key, mixed> $data
      * @return array<array-key, mixed>
      */
-    public static function redact(array $data): array
+    public static function redact(#[\SensitiveParameter] array $data): array
     {
         foreach ($data as $key => $value) {
             if (is_string($key)) {
                 $normalized = self::normalizeKey($key);
 
-                if (in_array($normalized, self::SENSITIVE_KEYS, true)) {
+                if (self::isSensitiveKey($normalized)) {
                     $data[$key] = '[REDACTED]';
 
                     continue;
@@ -99,7 +130,7 @@ final class ResponseContext
         return $data;
     }
 
-    public static function excerpt(string $body): string
+    public static function excerpt(#[\SensitiveParameter] string $body): string
     {
         // Drop <script>/<style> contents, then every remaining tag.
         $text = preg_replace('#<(script|style)\b[^>]*>.*?</\1>#is', ' ', $body) ?? $body;
@@ -114,21 +145,39 @@ final class ResponseContext
 
     /**
      * Scrub inline authorization headers, JWT tokens, query-string secrets
-     * and bare `key=value` / `key: value` secret pairs from diagnostic text.
+     * and bare or quoted `key=value` / `key: value` secret pairs from diagnostic text.
      */
-    public static function sanitizeText(string $text): string
+    public static function sanitizeText(#[\SensitiveParameter] string $text): string
     {
+        $key = self::SECRET_KEY_PATTERN;
+        $alreadyRedacted = '\[REDACTED\b|Bearer\s+\[REDACTED\b|Basic\s+\[REDACTED\b';
+
         $patterns = [
             '/\bBearer\s+(?!\[REDACTED\])[A-Za-z0-9._\-~+\/=]+/i' => 'Bearer [REDACTED]',
             '/\bBasic\s+(?!\[REDACTED\])[A-Za-z0-9+\/=]+/i' => 'Basic [REDACTED]',
-            '/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/' => '[REDACTED_JWT]',
-            '/(?<![A-Za-z0-9_])(access[-_]?token|refresh[-_]?token|id[-_]?token|payment[-_]?token|client[-_]?id|client[-_]?secret|business[-_]?key|api[-_]?key|private[-_]?key|secret[-_]?key|secret|token|password|authorization)(\\\?["\']?\s*[:=]\s*\\\?["\']?)(?!\[REDACTED|Bearer\s+\[REDACTED|Basic\s+\[REDACTED)([^&\s"\'<>},;\\\\]+)/i' => '$1$2[REDACTED]',
+            '/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?/' => '[REDACTED_JWT]',
+            // Escaped JSON quotes (`\"key\":\"secret...\"`), even when truncated before closing `\"`
+            '/(?<![A-Za-z0-9_])(' . $key . ')(\\\\["\']\s*[:=]\s*\\\\")(?!' . $alreadyRedacted . ')((?:\\\\(?!")|[^"\\\\])+)(?=\\\\"|$)/i' => '$1$2[REDACTED]',
+            '/(?<![A-Za-z0-9_])(' . $key . ')(\\\\["\']\s*[:=]\s*\\\\\')(?!' . $alreadyRedacted . ')((?:\\\\(?!\')|[^\'\\\\])+)(?=\\\\\'|$)/i' => '$1$2[REDACTED]',
+            // Standard double-quoted or single-quoted values (including spaces and truncated payloads)
+            '/(?<![A-Za-z0-9_])(' . $key . ')(["\']?\s*[:=]\s*")(?!' . $alreadyRedacted . ')((?:\\\\.|[^"\\\\]|\\\\$)+)(?="|$)/i' => '$1$2[REDACTED]',
+            '/(?<![A-Za-z0-9_])(' . $key . ')(["\']?\s*[:=]\s*\')(?!' . $alreadyRedacted . ')((?:\\\\.|[^\'\\\\]|\\\\$)+)(?=\'|$)/i' => '$1$2[REDACTED]',
+            // Unquoted `key=value` / `key: value`
+            '/(?<![A-Za-z0-9_])(' . $key . ')(["\']?\s*[:=]\s*)(?!["\'\\\\])(?!' . $alreadyRedacted . ')([^&\s"\'<>},;\\\\]+)/i' => '$1$2[REDACTED]',
         ];
 
-        return preg_replace(array_keys($patterns), array_values($patterns), $text) ?? $text;
+        $text = preg_replace(array_keys($patterns), array_values($patterns), $text) ?? '[REDACTED]';
+
+        // Free text can contain a local account or an international phone number.
+        // Skip ISO dates and digits embedded in references such as REF-12345678.
+        return preg_replace_callback(
+            '/(?<![a-z0-9])(?<![a-z0-9]-)(?!\d{4}-\d{2}-\d{2}\b)(?:(?:\+|00)\d(?:[ ().-]{0,3}\d){7,14}|(?:509[ ().-]{0,3})?\d(?:[ ().-]{0,3}\d){7})(?![a-z0-9])/i',
+            static fn (array $match): string => self::maskPhone($match[0]),
+            $text,
+        ) ?? '[REDACTED]';
     }
 
-    public static function maskPhone(string $value): string
+    public static function maskPhone(#[\SensitiveParameter] string $value): string
     {
         $digits = preg_replace('/\D+/', '', $value) ?? '';
         $len = strlen($digits);
@@ -141,6 +190,26 @@ final class ResponseContext
         $suffix = substr($digits, -2);
 
         return $prefix . str_repeat('*', max(2, $len - strlen($prefix) - 2)) . $suffix;
+    }
+
+    private static function isSensitiveKey(string $normalized): bool
+    {
+        if (in_array($normalized, self::SENSITIVE_KEYS, true)) {
+            return true;
+        }
+
+        $compact = str_replace('_', '', $normalized);
+        if (in_array($compact, self::COMPACT_SENSITIVE_KEYS, true)) {
+            return true;
+        }
+
+        foreach (self::SENSITIVE_KEY_SUFFIXES as $suffix) {
+            if (str_ends_with($normalized, $suffix)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function normalizeKey(string $key): string

@@ -83,30 +83,55 @@ final class Config
 
     public function apiBaseUrl(): string
     {
-        return rtrim($this->requireString('endpoints.' . $this->environmentName() . '.api'), '/');
+        return $this->baseUrl('api');
     }
 
     public function redirectBaseUrl(): string
     {
-        return rtrim($this->requireString('endpoints.' . $this->environmentName() . '.redirect'), '/');
+        return $this->baseUrl('redirect');
+    }
+
+    private function baseUrl(string $type): string
+    {
+        $url = rtrim($this->requireString('endpoints.' . $this->environmentName() . '.' . $type), '/');
+        $parts = parse_url($url);
+
+        if (filter_var($url, FILTER_VALIDATE_URL) === false
+            || strtolower($parts['scheme'] ?? '') !== 'https'
+            || ($parts['host'] ?? '') === ''
+            || isset($parts['user']) || isset($parts['pass'])
+            || isset($parts['query']) || isset($parts['fragment'])) {
+            throw new MoncashException("Invalid MonCash $type base URL. Use HTTPS with a valid host and no credentials, query or fragment.");
+        }
+
+        return $url;
     }
 
     public function redirectPrefix(): string
     {
         $base = $this->redirectBaseUrl();
         $path = $this->path('redirect');
+        $full = $base . $path;
 
-        if (!str_starts_with($base, 'https://') || !str_starts_with($path, '/')
-            || filter_var($base . $path, FILTER_VALIDATE_URL) === false) {
-            throw new MoncashException('Invalid MonCash payment redirect configuration.');
+        if (
+            filter_var($full, FILTER_VALIDATE_URL) === false
+            || str_contains($path, '#')
+            || preg_match('/\?(?:[^#]*&)?token=$/', $path) !== 1
+        ) {
+            throw new MoncashException('Invalid MonCash payment redirect configuration: `paths.redirect` must end with `?token=` (or `&token=`).');
         }
 
-        return $base . $path;
+        return $full;
     }
 
     public function path(string $name): string
     {
-        return $this->requireString("paths.$name");
+        $path = $this->requireString("paths.$name");
+        if (!str_starts_with($path, '/')) {
+            throw new MoncashException("MonCash path `$name` must start with a slash.");
+        }
+
+        return $path;
     }
 
     public function isIdempotent(string $pathKey): bool
@@ -160,14 +185,15 @@ final class Config
     }
 
     /**
-     * Cache key isolated per environment and client id. The client id is
-     * hashed so it never appears in clear text in the cache backend.
+     * Cache key isolated per environment, API base URL and client id. The
+     * fingerprint is hashed so credentials never appear in clear text in the
+     * cache backend.
      */
     public function tokenCacheKey(): string
     {
         $prefix = (string) data_get($this->config, 'token_cache.prefix', 'moncash:oauth_token');
 
-        return $prefix . ':' . hash('sha256', $this->environmentName() . '|' . $this->clientId());
+        return $prefix . ':' . hash('sha256', $this->environmentName() . '|' . $this->apiBaseUrl() . '|' . $this->clientId());
     }
 
     public function gatewayTimezone(): ?string
@@ -186,7 +212,7 @@ final class Config
     {
         $value = data_get($this->config, $key);
 
-        if (!is_string($value) || $value === '') {
+        if (!is_string($value) || trim($value) === '') {
             $hint = $envHint ? " (check the $envHint environment variable)" : '';
             throw new MoncashException("Missing MonCash config value for `$key`.$hint");
         }

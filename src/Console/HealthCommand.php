@@ -48,7 +48,7 @@ class HealthCommand extends Command
 
             $config->assertEnvironmentIsAllowed();
             $config->redirectPrefix();
-            $auth->refreshAccessToken();
+            $auth->probeAccessToken();
             $report['ok'] = true;
         } catch (MoncashException $e) {
             $report['error'] = $e->getMessage();

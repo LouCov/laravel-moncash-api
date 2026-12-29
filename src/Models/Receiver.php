@@ -45,13 +45,7 @@ final class Receiver
         if ($reference === null) {
             $this->reference = bin2hex(random_bytes(16));
         } else {
-            Guard::identifier($reference, 'Transfer reference', self::REFERENCE_MAX_LENGTH);
-
-            if (trim($reference) !== $reference) {
-                throw new InvalidArgumentException('Transfer reference cannot have leading or trailing whitespace.');
-            }
-
-            $this->reference = $reference;
+            $this->reference = Guard::identifier($reference, 'Transfer reference', self::REFERENCE_MAX_LENGTH);
         }
 
         $this->amount = $whole;

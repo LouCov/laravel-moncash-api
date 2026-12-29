@@ -112,6 +112,17 @@ final class PaymentTokenAndResponsesTest extends TestCase
         self::assertFalse($tx->matches('ORD-100', 2500, '000000000'));
         self::assertFalse($tx->matches('ORD-999', 2500));
         self::assertFalse($tx->matches('ORD-100', 2499));
+        self::assertFalse($tx->matches(' ORD-100', 2500));
+        self::assertFalse($tx->matches('ORD-100', 2500, '987654321 '));
+
+        foreach (['reference' => 'ORD-100 ', 'transaction_id' => ' 987654321'] as $key => $value) {
+            $padded = new TransactionResponse([$key => $value] + $tx->payment, []);
+            self::assertFalse($padded->matches('ORD-100', 2500, '987654321'));
+        }
+
+        $numeric = new TransactionResponse(['transaction_id' => 123, 'reference' => '0012', 'cost' => 2500, 'message' => 'successful'], []);
+        self::assertTrue($numeric->matches('0012', 2500, '123'));
+        self::assertFalse($numeric->matches('12', 2500, '123'));
 
         // Fractional cost must never be truncated to 2500 and pass verification.
         $tampered = new TransactionResponse(
@@ -214,23 +225,28 @@ final class PaymentTokenAndResponsesTest extends TestCase
         self::assertStringNotContainsString('color:red', (string) $ctx['body_excerpt']);
 
         $jsonResponse = new ClientResponse(new Psr7Response(200, ['Content-Type' => 'application/json'], json_encode([
-            'access_token'  => 'super-secret-jwt',
-            'accessToken'   => 'camel-case-secret',
-            'payment_token' => 'secret-payment-token',
-            'client-secret' => 'kebab-case-secret',
-            'client_id'     => 'my-client-id',
-            'business_key'  => 'my-business-key',
-            'payer'         => '50937001122',
-            'detail'        => 'Header Authorization: Basic dXNlcjpwYXNz failed client_secret=demo_secret',
-            'message'       => '{"access_token":"json-inline-secret"}',
-            'escaped'       => '{\\"access_token\\":\\"escaped-inline-secret\\"}',
-            'nested'        => ['secret_key' => 'shh', 'status' => 400],
+            'access_token'       => 'super-secret-jwt',
+            'accessToken'        => 'camel-case-secret',
+            'accesstoken'        => 'compact-key-secret',
+            'MONCASH_SECRET_KEY' => 'prefixed-env-secret',
+            'payment_token'      => 'secret-payment-token',
+            'client-secret'      => 'kebab-case-secret',
+            'client_id'          => 'my-client-id',
+            'business_key'       => 'my-business-key',
+            'payer'              => '50937001122',
+            'detail'             => 'Header Authorization: Basic dXNlcjpwYXNz failed client_secret=demo_secret',
+            'quoted_spaces'      => 'Config MONCASH_SECRET_KEY="multi word secret value" and token=\'second spaced secret\' failed',
+            'message'            => '{"access_token":"json-inline-secret","accesstoken":"compact spaced secret"}',
+            'escaped'            => '{\\"access_token\\":\\"escaped inline secret with spaces\\"}',
+            'nested'             => ['secret_key' => 'shh', 'status' => 400],
         ], JSON_THROW_ON_ERROR)));
 
         $redacted = ResponseContext::fromResponse($jsonResponse);
 
         self::assertSame('[REDACTED]', $redacted['access_token']);
         self::assertSame('[REDACTED]', $redacted['accessToken']);
+        self::assertSame('[REDACTED]', $redacted['accesstoken']);
+        self::assertSame('[REDACTED]', $redacted['MONCASH_SECRET_KEY']);
         self::assertSame('[REDACTED]', $redacted['payment_token']);
         self::assertSame('[REDACTED]', $redacted['client-secret']);
         self::assertSame('[REDACTED]', $redacted['client_id']);
@@ -238,10 +254,74 @@ final class PaymentTokenAndResponsesTest extends TestCase
         self::assertSame('509******22', $redacted['payer']);
         self::assertStringNotContainsString('dXNlcjpwYXNz', (string) $redacted['detail']);
         self::assertStringNotContainsString('demo_secret', (string) $redacted['detail']);
+        self::assertStringNotContainsString('multi word secret value', (string) $redacted['quoted_spaces']);
+        self::assertStringNotContainsString('second spaced secret', (string) $redacted['quoted_spaces']);
         self::assertStringNotContainsString('json-inline-secret', (string) $redacted['message']);
-        self::assertStringNotContainsString('escaped-inline-secret', (string) $redacted['escaped']);
+        self::assertStringNotContainsString('compact spaced secret', (string) $redacted['message']);
+        self::assertStringNotContainsString('escaped inline secret with spaces', (string) $redacted['escaped']);
         self::assertSame('[REDACTED]', $redacted['nested']['secret_key']);
         self::assertSame(400, $redacted['nested']['status']);
+
+        // Truncated JSON / text cut mid-secret before the closing quote must still be scrubbed.
+        $truncatedInputs = [
+            '{"access_token":"truncated-double-quote-secret',
+            "{\"client_secret\":'truncated-single-quote-secret",
+            '{\\"payment_token\\":\\"truncated escaped secret with spaces\\',
+            'MONCASH_SECRET_KEY="unclosed env secret value',
+            'jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkw',
+        ];
+
+        foreach ($truncatedInputs as $rawTruncated) {
+            $truncatedResponse = new ClientResponse(new Psr7Response(502, ['Content-Type' => 'application/json'], $rawTruncated));
+            $truncatedCtx = ResponseContext::fromResponse($truncatedResponse);
+            $excerpt = (string) ($truncatedCtx['body_excerpt'] ?? '');
+
+            self::assertStringNotContainsString('truncated-double-quote-secret', $excerpt);
+            self::assertStringNotContainsString('truncated-single-quote-secret', $excerpt);
+            self::assertStringNotContainsString('truncated escaped secret', $excerpt);
+            self::assertStringNotContainsString('unclosed env secret', $excerpt);
+            self::assertStringNotContainsString('eyJzdWIiOiIxMjM0NTY3ODkw', $excerpt);
+        }
+
+        $paddedToken = \LouCov\LaravelMonCashApi\Models\PaymentToken::fromArray([
+            'token'   => '  tok-padded-123  ',
+            'created' => '2026-12-29 12:00:00:000',
+            'expired' => '2026-12-29 12:10:00:000',
+        ]);
+        self::assertSame('tok-padded-123', $paddedToken->token);
+    }
+
+    public function test_customer_status_recognizes_documented_kyc_variants_and_balance_rejects_infinity(): void
+    {
+        foreach (['fullykyc', 'fullkyc', 'fullykc', 'Fully_KYC', 'full-kyc'] as $verifiedType) {
+            $status = new \LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse($verifiedType, ['registered', 'active'], []);
+            self::assertTrue($status->isFullyVerified(), "Expected `$verifiedType` to be recognized as fully verified.");
+        }
+
+        $unverified = new \LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse('partialkyc', ['registered'], []);
+        self::assertFalse($unverified->isFullyVerified());
+
+        $finiteBalance = new \LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse(['balance' => '2450.75'], []);
+        self::assertSame(2450.75, $finiteBalance->amount());
+
+        foreach (['1e999', '-1e999', INF, -INF, NAN, 'not-a-number', null] as $invalidBalance) {
+            $resp = new \LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse(['balance' => $invalidBalance], []);
+            self::assertNull($resp->amount());
+        }
+    }
+
+    public function test_phone_numbers_are_masked_in_free_text_and_html_errors(): void
+    {
+        $context = ResponseContext::redact([
+            'message' => 'Customer account 50937000000 is inactive',
+            'nested' => ['detail' => 'Receiver +509 37 00-11-22 and payer 37001122'],
+            'timestamp' => '1700000000000',
+        ]);
+        self::assertSame('Customer account 509******00 is inactive', $context['message']);
+        self::assertSame('Receiver 509******22 and payer 37****22', $context['nested']['detail']);
+        self::assertSame('1700000000000', $context['timestamp']);
+        self::assertSame('REF-12345678 on 2026-12-29', ResponseContext::sanitizeText('REF-12345678 on 2026-12-29'));
+        self::assertSame('Account 509******22', ResponseContext::excerpt('<p>Account 509-3700-1122</p>'));
     }
 
     public function test_exception_classification_helpers(): void

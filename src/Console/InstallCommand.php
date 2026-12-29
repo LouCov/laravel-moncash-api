@@ -37,7 +37,10 @@ class InstallCommand extends Command
             return self::FAILURE;
         }
 
-        $sync   = new EnvFileSynchronizer($this->laravel->basePath());
+        $envPath = method_exists($this->laravel, 'environmentFilePath')
+            ? $this->laravel->environmentFilePath()
+            : null;
+        $sync   = new EnvFileSynchronizer($this->laravel->basePath(), $envPath);
         $report = $sync->sync();
 
         $failed = false;

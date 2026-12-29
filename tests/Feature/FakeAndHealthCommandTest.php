@@ -8,6 +8,9 @@ use LouCov\LaravelMonCashApi\ComposerScripts;
 use LouCov\LaravelMonCashApi\Contracts\MoncashGateway;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException;
 use LouCov\LaravelMonCashApi\Facades\MoncashApi;
+use LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse;
+use LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse;
+use LouCov\LaravelMonCashApi\Responses\TransferStatusResponse;
 use LouCov\LaravelMonCashApi\Support\EnvFileSynchronizer;
 use LouCov\LaravelMonCashApi\Testing\MoncashFake;
 use LouCov\LaravelMonCashApi\Tests\TestCase;
@@ -60,6 +63,54 @@ final class FakeAndHealthCommandTest extends TestCase
         } catch (MoncashRequestException $e) {
             self::assertTrue($e->isNotFound());
         }
+    }
+
+    public function test_fake_records_prefunded_lookups_and_resolves_closures(): void
+    {
+        $fake = MoncashApi::fake();
+        $fake->fakeTransferStatus('REF-1', fn (string $ref) => new TransferStatusResponse('successful', ['reference' => $ref]));
+        $fake->fakeBalance(fn () => new PrefundedBalanceResponse(['balance' => 501.5], []));
+        $fake->fakeCustomerStatus('50937000000', fn (string $account) => new CustomerStatusResponse('fullkyc', ['active'], ['account' => $account]));
+
+        self::assertSame('REF-1', MoncashApi::transferStatus('REF-1')->raw['reference']);
+        self::assertSame(501.5, MoncashApi::prefundedBalance()->amount());
+        self::assertSame('50937000000', MoncashApi::customerStatus('50937000000')->raw['account']);
+        $fake->assertTransferStatusChecked('REF-1');
+        $fake->assertPrefundedBalanceChecked();
+        $fake->assertCustomerStatusChecked('50937000000');
+        self::assertCount(3, $fake->recorded());
+    }
+
+    public function test_fake_records_failed_calls_and_validates_references_like_the_gateway(): void
+    {
+        $fake = MoncashApi::fake();
+        foreach ([' REF-1', str_repeat('R', 65)] as $invalid) {
+            try {
+                MoncashApi::transferStatus($invalid);
+                self::fail('Expected an invalid transfer reference.');
+            } catch (InvalidArgumentException) {
+                $fake->assertNothingSent();
+            }
+        }
+
+        $fake->fakeTransferStatus('REF-1', new MoncashRequestException('forbidden', 403));
+        $fake->fakeBalance(new MoncashRequestException('outage', 503));
+        $fake->fakeCustomerStatus('50937000000', fn () => new MoncashRequestException('invalid account', 400));
+        foreach ([
+            [fn () => MoncashApi::transferStatus('MISSING'), 404],
+            [fn () => MoncashApi::transferStatus('REF-1'), 403],
+            [fn () => MoncashApi::prefundedBalance(), 503],
+            [fn () => MoncashApi::customerStatus('50937000000'), 400],
+        ] as [$call, $status]) {
+            try {
+                $call();
+                self::fail('Expected the fake to throw.');
+            } catch (MoncashRequestException $e) {
+                self::assertSame($status, $e->statusCode());
+            }
+        }
+        self::assertCount(4, $fake->recorded());
+        $fake->assertTransferStatusChecked('MISSING');
     }
 
     public function test_health_command_reports_ok_and_outage_states(): void
@@ -165,6 +216,75 @@ final class FakeAndHealthCommandTest extends TestCase
             chmod($roEnv, 0644);
             @unlink($roEnv);
             @rmdir($roDir);
+
+            // 3) Multiline quoted MonCash values must be removed completely on unsync
+            // without corrupting the file or stripping inner lines of unrelated variables.
+            $multiDir = $tmpDir . '/multi';
+            mkdir($multiDir, 0700, true);
+            $multiEnv = $multiDir . '/.env';
+            file_put_contents(
+                $multiEnv,
+                "APP_NAME=Demo\n"
+                . "MONCASH_SECRET_KEY=\"first-secret-line\nsecond-secret-line\nthird-secret-line\"\n"
+                . "APP_NOTES=\"keep-first\nMONCASH_SANDBOX=true\nkeep-last\"\n"
+                . "MONCASH_CLIENT_ID='single-line-1\nsingle-line-2'\n"
+                . "DB_CONNECTION=sqlite\n",
+            );
+
+            $multiSync = new EnvFileSynchronizer($multiDir);
+            $removed = $multiSync->unsync();
+
+            self::assertContains('MONCASH_SECRET_KEY', $removed['.env'] ?? []);
+            self::assertContains('MONCASH_CLIENT_ID', $removed['.env'] ?? []);
+
+            $parsed = \Dotenv\Dotenv::createImmutable($multiDir)->load();
+            self::assertSame('Demo', $parsed['APP_NAME'] ?? null);
+            self::assertSame("keep-first\nMONCASH_SANDBOX=true\nkeep-last", $parsed['APP_NOTES'] ?? null);
+            self::assertSame('sqlite', $parsed['DB_CONNECTION'] ?? null);
+            self::assertArrayNotHasKey('MONCASH_SECRET_KEY', $parsed);
+            self::assertArrayNotHasKey('MONCASH_CLIENT_ID', $parsed);
+
+            @unlink($multiEnv);
+            @rmdir($multiDir);
+
+            // 4) Quoted key names, backticks in unquoted values, and unterminated multiline strings.
+            $edgeDir = $tmpDir . '/edge';
+            mkdir($edgeDir, 0700, true);
+            $edgeEnv = $edgeDir . '/.env';
+            file_put_contents(
+                $edgeEnv,
+                "\"MONCASH_SANDBOX\"=false\n"
+                . "'MONCASH_CLIENT_ID'=quoted-id\n"
+                . "MONCASH_SECRET_KEY=`tick-without-closing\n"
+                . "APP_KEEP=preserved\n",
+            );
+
+            $edgeSync = new EnvFileSynchronizer($edgeDir);
+            $edgeAdded = $edgeSync->sync();
+            self::assertNotContains('MONCASH_SANDBOX', $edgeAdded['.env'] ?? []);
+            self::assertNotContains('MONCASH_CLIENT_ID', $edgeAdded['.env'] ?? []);
+            self::assertNotContains('MONCASH_SECRET_KEY', $edgeAdded['.env'] ?? []);
+
+            $edgeRemoved = $edgeSync->unsync();
+            self::assertContains('MONCASH_SANDBOX', $edgeRemoved['.env'] ?? []);
+            self::assertContains('MONCASH_CLIENT_ID', $edgeRemoved['.env'] ?? []);
+            self::assertContains('MONCASH_SECRET_KEY', $edgeRemoved['.env'] ?? []);
+            self::assertSame("APP_KEEP=preserved\n", file_get_contents($edgeEnv));
+
+            // Unterminated multiline double-quoted value must abort both sync() and unsync() untouched.
+            $brokenContent = "APP_BROKEN=\"unclosed\nMONCASH_SANDBOX=true\n";
+            file_put_contents($edgeEnv, $brokenContent);
+
+            self::assertSame([], $edgeSync->sync());
+            self::assertSame('unterminated quoted value', $edgeSync->issues()['.env'] ?? null);
+            self::assertSame($brokenContent, file_get_contents($edgeEnv));
+
+            self::assertSame([], $edgeSync->unsync());
+            self::assertSame('unterminated quoted value', $edgeSync->issues()['.env'] ?? null);
+            self::assertSame($brokenContent, file_get_contents($edgeEnv));
+
+            @unlink($edgeEnv);
+            @rmdir($edgeDir);
         } finally {
             @unlink($tmpDir . '/.env');
             @rmdir($tmpDir);
@@ -256,6 +376,151 @@ final class FakeAndHealthCommandTest extends TestCase
             @rmdir($tmpDir . '/vendor');
             @unlink($tmpDir . '/.env');
             @unlink($tmpDir . '/composer.json');
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function test_fake_enriches_transfer_and_payment_exceptions_and_composer_editor_preserves_empty_json_objects(): void
+    {
+        $fake = MoncashApi::fake()
+            ->fakeTransfer(new \LouCov\LaravelMonCashApi\Exceptions\MoncashConnectionException('Simulated timeout'))
+            ->fakePayment(new \LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException('Gateway Timeout', code: 504));
+
+        $firstCaught = null;
+        try {
+            $fake->transfer(500, '50937000000', 'Payout', 'FAKE-REF-77');
+            self::fail('Expected MoncashConnectionException from fakeTransfer.');
+        } catch (\LouCov\LaravelMonCashApi\Exceptions\MoncashConnectionException $e) {
+            $firstCaught = $e;
+            self::assertFalse($e->isRetryable());
+            self::assertSame('FAKE-REF-77', $e->transferReference());
+        }
+
+        // Second call using the exact same shared exception stub must NOT overwrite $firstCaught's reference.
+        try {
+            $fake->transfer(500, '50937000000', 'Payout', 'FAKE-REF-88');
+            self::fail('Expected second MoncashConnectionException from fakeTransfer.');
+        } catch (\LouCov\LaravelMonCashApi\Exceptions\MoncashConnectionException $secondCaught) {
+            self::assertNotSame($firstCaught, $secondCaught);
+            self::assertSame('FAKE-REF-77', $firstCaught->transferReference());
+            self::assertSame('FAKE-REF-88', $secondCaught->transferReference());
+        }
+
+        try {
+            $fake->payment(1000, 'ORD-FAKE-504');
+            self::fail('Expected MoncashRequestException from fakePayment.');
+        } catch (\LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException $e) {
+            self::assertFalse($e->isRetryable());
+        }
+
+        $tmpDir = sys_get_temp_dir() . '/moncash-composer-obj-' . bin2hex(random_bytes(6));
+        mkdir($tmpDir, 0700, true);
+        $composerPath = $tmpDir . '/composer.json';
+        file_put_contents(
+            $composerPath,
+            "{\n    \"name\": \"acme/demo\",\n    \"config\": {},\n    \"autoload\": {}\n}\n",
+        );
+
+        try {
+            \LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::registerUninstallHook($tmpDir);
+            $withHook = (string) file_get_contents($composerPath);
+            self::assertStringContainsString('"config": {}', $withHook);
+            self::assertStringContainsString('"autoload": {}', $withHook);
+            self::assertStringContainsString('pre-package-uninstall', $withHook);
+
+            $status = \LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::removeUninstallHook($tmpDir);
+            self::assertSame(\LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::HOOK_REMOVED, $status);
+
+            $withoutHook = (string) file_get_contents($composerPath);
+            self::assertStringContainsString('"config": {}', $withoutHook);
+            self::assertStringContainsString('"autoload": {}', $withoutHook);
+            self::assertStringNotContainsString('pre-package-uninstall', $withoutHook);
+
+            self::assertSame(
+                \LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::HOOK_ABSENT,
+                \LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::removeUninstallHook($tmpDir),
+            );
+
+            \LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::registerUninstallHook($tmpDir);
+            chmod($composerPath, 0444);
+            self::assertSame(
+                \LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::HOOK_FAILED,
+                \LouCov\LaravelMonCashApi\Support\ComposerJsonEditor::removeUninstallHook($tmpDir),
+            );
+            chmod($composerPath, 0644);
+        } finally {
+            @chmod($composerPath, 0644);
+            @unlink($composerPath);
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function test_health_command_does_not_evict_valid_cached_token_on_transient_outage_and_env_sync_respects_custom_env_file(): void
+    {
+        config()->set('moncash.http.retries', 0);
+
+        $oauthCalls = 0;
+        Http::fake([
+            '*/Api/oauth/token' => function () use (&$oauthCalls) {
+                $oauthCalls++;
+
+                return $oauthCalls === 1
+                    ? Http::response(['access_token' => 'cached-prod-token-alive', 'expires_in' => 59], 200)
+                    : Http::response('OAuth temporary outage', 503);
+            },
+            '*/Api/v1/PrefundedBalance' => function (\Illuminate\Http\Client\Request $request) {
+                return $request->hasHeader('Authorization', 'Bearer cached-prod-token-alive')
+                    ? Http::response(['balance' => ['balance' => 750.0, 'message' => 'successful']], 200)
+                    : Http::response(['error' => 'invalid_token'], 401);
+            },
+        ]);
+
+        // 1) Warm the shared OAuth cache with a valid token.
+        self::assertSame(750.0, MoncashApi::prefundedBalance()->amount());
+        self::assertSame(1, $oauthCalls);
+
+        // 2) `moncash:health` runs during a transient OAuth 503 outage: it fails,
+        //    but MUST NOT evict the still-valid cached token!
+        $exit = \Illuminate\Support\Facades\Artisan::call('moncash:health', ['--json' => true]);
+        self::assertSame(1, $exit);
+        self::assertSame(2, $oauthCalls);
+
+        // 3) Concurrent payment/balance operations keep working from the intact cached token.
+        self::assertSame(750.0, MoncashApi::prefundedBalance()->amount());
+        self::assertSame(2, $oauthCalls);
+
+        // 4) Custom environment file (`.env.testing`) must not modify or wipe `.env` on unsync().
+        $tmpDir = sys_get_temp_dir() . '/moncash-custom-env-' . bin2hex(random_bytes(6));
+        mkdir($tmpDir, 0700, true);
+        $mainEnv = $tmpDir . '/.env';
+        $exampleEnv = $tmpDir . '/.env.example';
+        $testingEnv = $tmpDir . '/.env.testing';
+
+        $mainContent = "APP_ENV=production\nMONCASH_SANDBOX=false\nMONCASH_CLIENT_ID=prod-id\n";
+        $exampleContent = "APP_ENV=local\nMONCASH_SANDBOX=true\n";
+        file_put_contents($mainEnv, $mainContent);
+        file_put_contents($exampleEnv, $exampleContent);
+        file_put_contents($testingEnv, "APP_ENV=testing\n");
+
+        try {
+            $testingSync = new EnvFileSynchronizer($tmpDir, $testingEnv);
+            $added = $testingSync->sync();
+
+            self::assertArrayHasKey('.env.testing', $added);
+            self::assertArrayNotHasKey('.env', $added);
+            self::assertSame($mainContent, file_get_contents($mainEnv));
+
+            $removed = $testingSync->unsync();
+            self::assertArrayHasKey('.env.testing', $removed);
+            self::assertArrayNotHasKey('.env', $removed);
+            self::assertArrayNotHasKey('.env.example', $removed);
+            self::assertSame($mainContent, file_get_contents($mainEnv));
+            self::assertSame("APP_ENV=testing\n", file_get_contents($testingEnv));
+            self::assertStringContainsString('MONCASH_SANDBOX=true', (string) file_get_contents($exampleEnv));
+        } finally {
+            @unlink($mainEnv);
+            @unlink($exampleEnv);
+            @unlink($testingEnv);
             @rmdir($tmpDir);
         }
     }

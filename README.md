@@ -13,7 +13,7 @@ transfers — behind a clean, testable API.
 ## Highlights
 
 - **Short-lived OAuth token cache (`~59s`)** — respects `expires_in` minus a safety buffer, uses an anti-stampede cache lock, and automatically invalidates + refreshes the token on `401`.
-- **Safe HTTP retry policy** — retries transient network / `408` / `429` / `5xx` failures **only** on idempotent endpoints (`oauth`, `retrieve_transaction`, `retrieve_order`). `CreatePayment` and `Transfert` are never retried on network or `5xx` failures and report `isRetryable() === false` once sent (an HTTP `401` expired/revoked bearer token, rejected before gateway execution, refreshes the token conditionally and replays once).
+- **Safe HTTP retry policy** — retries transient network errors and HTTP `408`, `429`, `500`, `502`, `503` or `504` only for OAuth and read operations, including prefunded lookups. `CreatePayment` and `Transfert` are never retried on network or `5xx` failures and report `isRetryable() === false` once sent (an HTTP `401` expired/revoked bearer token, rejected before gateway execution, refreshes the token conditionally and replays once).
 - **Timezone-safe `PaymentToken` expiry** — computes effective expiration from the token lifetime (`expired - created`) anchored on the response receipt time, with configurable redirect leeway (`isExpired(60)`).
 - **Strict HTG verification helpers** — refuses fractional gourde amounts instead of silently truncating them, validates callback identifiers, and provides `$tx->matches($orderId, $amount, $transactionId)`.
 - **Sanitized error diagnostics & events** — redacts secrets in `context()`, preserves a clean `body_excerpt` when MonCash returns non-JSON HTML `500` pages, and dispatches Laravel events for observability.
@@ -35,7 +35,7 @@ that Laravel runs after every `composer install` / `composer update`, the packag
 - publishes `config/moncash.php` to your application (only if it doesn't exist yet)
 - appends its core environment variables to your `.env` and `.env.example` files
 
-All writes are **idempotent**, **atomic** (temp file + `rename()`), and
+Environment file updates are **idempotent**, **atomic** (temp file + `rename()`), and
 **permission-preserving**.
 
 After installation, fill in the required values in your `.env` file:
@@ -49,6 +49,10 @@ MONCASH_SANDBOX=true                # required — flip to `false` for live mode
 > `MONCASH_SANDBOX` defaults to `true` so fresh installs (or an accidentally
 > blank `MONCASH_SANDBOX=`) always point at the sandbox gateway. Only explicit
 > falsy values (`false`, `0`, `off`, `no`) switch to live mode.
+
+Custom API and redirect base URLs must use HTTPS and include a valid host.
+Keep credentials, query strings and fragments out of the base URLs. Endpoint
+paths must begin with `/`.
 
 To re-run the installer manually (for example on a fresh clone):
 
@@ -120,9 +124,13 @@ php artisan moncash:uninstall
 
 ## Compatibility
 
-Version 4 supports PHP 8.2+ with Laravel 12 and 13. Laravel 9, 10, and 11 are
-outside the supported compatibility matrix. Custom implementations of
-`MoncashGateway` must implement the v4 interface methods.
+| Laravel | Minimum PHP version |
+|---|---|
+| 12 | 8.2 |
+| 13 | 8.3 |
+
+These are the minimum versions for applications using the package. The current
+development lock file requires PHP 8.4.1 or later for a local `composer install`.
 
 
 ## Usage
@@ -155,15 +163,15 @@ return redirect()->away($response->redirectUrl);
 
 ### Upgrading from v3
 
-Version 4 requires PHP 8.2 or newer and supports Laravel 12 and 13. Update
-custom `MoncashGateway` implementations to include `transferStatus`,
+Update custom `MoncashGateway` implementations to include `transferStatus`,
 `prefundedBalance`, and `customerStatus`.
 
-Review `MONCASH_SANDBOX` before deploying. If an old published config or cached
-config could have interpreted a blank value as live mode, requests are blocked
-until the setting is explicit. Set `MONCASH_SANDBOX=true` or `false`, publish
-the current config, clear the config cache with `php artisan config:clear`,
-then run `php artisan moncash:health`.
+Review `MONCASH_SANDBOX` before deploying. If an unversioned configuration cache
+selects live mode, the package blocks requests unless the system environment
+explicitly confirms live mode. Laravel skips loading `.env` when configuration
+is cached. Set the intended value, migrate the published config while preserving
+custom settings, rebuild the cache with `php artisan config:cache` and verify
+the reported environment with `php artisan moncash:health`.
 
 ### 3. Container resolution
 
@@ -175,6 +183,14 @@ $response = $moncash->payment(1000, 'ORDER-123');
 ---
 
 ### Available methods
+
+Order IDs, transaction IDs and transfer references must have no leading or
+trailing whitespace. Identifier comparisons preserve leading zeroes.
+
+When supplied, the top-level MonCash response `mode` must match the configured
+environment and `status` must be `202` for payment creation or `200` for other
+business operations. A mismatch raises `MoncashRequestException` with the actual
+HTTP status, even on HTTP success.
 
 #### `payment(mixed $amount, string $orderId): PaymentResponse`
 
@@ -242,6 +258,12 @@ $tx->isSuccessful();    // bool    — message is 'successful' and transactionId
 $tx->toArray();         // array
 $tx->raw;               // array   — raw API response
 ```
+
+> **Callback & webhook idempotency:** Because MonCash can deliver both the
+> customer's browser redirect and the server webhook concurrently (or replay a
+> callback), enforce a `UNIQUE` database index on the MonCash `transaction_id`
+> and confirm the order inside a `DB::transaction()` with `lockForUpdate()` so
+> an order is never credited twice.
 
 #### `transfer(mixed $amount, string $receiver, string $desc = '', ?string $reference = null): TransferResponse`
 
@@ -338,8 +360,12 @@ When `moncash.events` is `true` (default), the package dispatches:
 - `LouCov\LaravelMonCashApi\Events\MoncashAccessTokenIssued` (`$sandbox`, `$expiresIn`, `$cachedForSeconds`)
 
 Credentials and access tokens are **never** included in events or exception
-contexts, and listener exceptions are isolated so they never mask the outcome
-of a payment or transfer.
+contexts, cached OAuth tokens are **AEAD-encrypted** at rest (and in native
+Laravel `CacheHit` / `KeyWritten` events), and listener exceptions are isolated
+so they never mask the outcome of a payment or transfer. If your application
+uses **Laravel Telescope** with `HttpClientWatcher` enabled, keep
+`Telescope::hideRequestHeaders(['authorization'])` and OAuth response-body
+filtering enabled in `TelescopeServiceProvider`.
 
 ---
 
@@ -364,6 +390,13 @@ $fake->fakeTransactionByOrderId(
 $fake->assertPaymentCreatedFor(1000, 'ORDER-123');
 $fake->assertOrderLookedUp('ORDER-123');
 ```
+
+For prefunded operations, `fakeTransferStatus($reference, $response)`,
+`fakeBalance($response)` and `fakeCustomerStatus($account, $response)` accept a
+response object, an exception or a closure. An unstubbed transfer reference
+raises a 404 exception. Check recorded calls with
+`assertTransferStatusChecked($reference)`, `assertPrefundedBalanceChecked()` and
+`assertCustomerStatusChecked($account)`.
 
 
 ## Running Package Checks & Tests

@@ -86,8 +86,8 @@ class MoncashServiceProvider extends ServiceProvider
             // A pre-upgrade cache has already lost the original environment value.
             if (!isset($published['config_version'])) {
                 $rawSandbox = getenv('MONCASH_SANDBOX');
-                $ambiguousSandbox = $rawSandbox === false || trim($rawSandbox) === '';
-                $repository->set('moncash.legacy_sandbox', $ambiguousSandbox && !$repository->get('moncash.sandbox', true));
+                // Only an explicit live setting can confirm a legacy cached live configuration.
+                $repository->set('moncash.legacy_sandbox', $rawSandbox === false || Config::toBool($rawSandbox, true));
             }
 
             return;
@@ -195,7 +195,10 @@ class MoncashServiceProvider extends ServiceProvider
     private function syncEnvironmentFile(): void
     {
         try {
-            $sync   = new EnvFileSynchronizer($this->app->basePath());
+            $envPath = method_exists($this->app, 'environmentFilePath')
+                ? $this->app->environmentFilePath()
+                : null;
+            $sync   = new EnvFileSynchronizer($this->app->basePath(), $envPath);
             $report = $sync->sync();
         } catch (Throwable) {
             // Never break `package:discover` on a file-write error — the

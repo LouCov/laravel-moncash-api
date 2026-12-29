@@ -4,7 +4,10 @@ namespace LouCov\LaravelMonCashApi\Responses;
 
 final class CustomerStatusResponse
 {
-    /** @param list<string> $statuses @param array<string, mixed> $raw */
+    /**
+     * @param list<string> $statuses
+     * @param array<string, mixed> $raw
+     */
     public function __construct(public readonly ?string $type, public readonly array $statuses, public readonly array $raw)
     {
     }
@@ -21,6 +24,8 @@ final class CustomerStatusResponse
 
     public function isFullyVerified(): bool
     {
-        return in_array(strtolower((string) $this->type), ['fullykyc', 'fullkyc'], true);
+        $normalized = preg_replace('/[\s\-_]+/', '', strtolower((string) $this->type)) ?? '';
+
+        return in_array($normalized, ['fullykyc', 'fullkyc', 'fullykc'], true);
     }
 }

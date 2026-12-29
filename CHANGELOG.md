@@ -3,15 +3,19 @@
 ## v4.0.0
 
 ### Added
-- Transfer status lookup, prefunded balance lookup, and MonCash customer status lookup.
-- Legacy v3 config detection that blocks ambiguous live mode until operators review their sandbox setting.
-- Strict MonCash payment-token date parsing and improved `.env` installer failure reporting.
+- Transfer status lookup, prefunded balance lookup, and MonCash customer status lookup (including Digicel's documented `fullykc` KYC type variant).
+- Legacy v3 config detection that blocks ambiguous live mode (including pre-upgrade config caches without explicit system confirmation) until operators review their sandbox setting.
+- Strict MonCash payment-token date parsing, HTTPS enforcement for gateway base URLs, and improved `.env` installer failure reporting.
+- Prefunded call recording, closure/exception scripting, and `404` unknown-transfer handling in `MoncashFake`.
 
 ### Changed
 - `MoncashGateway` now uses `mixed` amounts and includes prefunded endpoints. Custom implementations must adopt the v4 contract.
 - Supported runtime is PHP 8.2+ and Laravel 12–13. Laravel 9–11 are no longer in the support matrix.
-- Cache backend exception messages no longer include backend details that can contain cached token values.
+- Cached OAuth tokens are now AEAD-encrypted at rest and in native Laravel cache events (`KeyWritten`, `CacheHit`), cache keys isolate by environment, API base URL, and client ID, cache backend exception messages omit backend details, and `moncash:health` probes OAuth via `probeAccessToken()` without evicting the shared production token cache.
 - OAuth renewal lock budget now includes retry delays. A second 401 conditionally evicts its rejected token without a third replay.
+- `#[SensitiveParameter]` now protects HTTP `Response` objects and raw gateway/request payloads across validation paths; `ResponseContext` redacts compact keys (`accesstoken`), prefixed keys (`MONCASH_SECRET_KEY`), quoted secrets containing spaces (even on truncated payloads), and phone numbers in free-text diagnostics, while malformed OAuth 200 responses omit raw body excerpts.
+- Gateway responses with contradictory `status`/`mode` fields, incomplete `RetrievePayment` payloads, invalid or associative `CustomerStatus` entries, non-finite prefunded balances, or malformed transfer receiver phone strings are rejected; `paths.redirect` is verified to end with `?token=` / `&token=` before creating a session; whitespace-only OAuth credentials are rejected and `PaymentToken` trims token strings consistently.
+- `EnvFileSynchronizer` respects `$app->environmentFilePath()` (e.g. `.env.testing`) and aligns with `vlucas/phpdotenv` (quoted variable names, only `"`/`'` multiline delimiters, safe abort on unterminated quoted strings), `ComposerJsonEditor` preserves empty JSON objects (`{}`), and `MoncashFake` clones and enriches simulated `transfer()`/`payment()` exceptions per call without mutating shared stub instances.
 
 ### Migration from v3
 - Update custom `MoncashGateway` implementations to the v4 signatures and new methods, or use `MoncashApi::fake()` in tests.

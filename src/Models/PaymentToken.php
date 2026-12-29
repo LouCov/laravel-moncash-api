@@ -26,19 +26,22 @@ final class PaymentToken
      */
     private const DATE_FORMAT = 'Y-m-d H:i:s:v';
 
+    public readonly string $token;
     public readonly ?CarbonImmutable $receivedAt;
 
     public function __construct(
-        public readonly string $token,
+        string $token,
         public readonly string $created,
         public readonly string $expired,
         ?DateTimeInterface $receivedAt = null,
         public readonly ?string $timezone = null,
     ) {
-        if (trim($token) === '') {
+        $trimmed = trim($token);
+        if ($trimmed === '') {
             throw new InvalidArgumentException('Payment token cannot be empty.');
         }
 
+        $this->token = $trimmed;
         $this->receivedAt = $receivedAt !== null ? CarbonImmutable::instance($receivedAt) : null;
     }
 

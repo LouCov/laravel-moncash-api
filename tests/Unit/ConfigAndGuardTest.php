@@ -2,10 +2,13 @@
 
 namespace LouCov\LaravelMonCashApi\Tests\Unit;
 
+use Illuminate\Config\Repository;
+use Illuminate\Foundation\Application;
 use InvalidArgumentException;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashException;
 use LouCov\LaravelMonCashApi\Models\Order;
 use LouCov\LaravelMonCashApi\Models\Receiver;
+use LouCov\LaravelMonCashApi\MoncashServiceProvider;
 use LouCov\LaravelMonCashApi\Support\Config;
 use LouCov\LaravelMonCashApi\Support\Guard;
 use PHPUnit\Framework\TestCase;
@@ -66,6 +69,74 @@ final class ConfigAndGuardTest extends TestCase
         $config->assertEnvironmentIsAllowed();
     }
 
+    public function test_cached_legacy_live_mode_needs_explicit_system_confirmation(): void
+    {
+        $previous = getenv('MONCASH_SANDBOX');
+        $repository = new Repository();
+        $app = $this->createStub(Application::class);
+        $app->method('configurationIsCached')->willReturn(true);
+        $app->method('make')->willReturn($repository);
+        $provider = new MoncashServiceProvider($app);
+
+        try {
+            foreach ([null, '', '  ', 'invalid', 'true', '1', 'yes', 'false', '0', 'off', 'no'] as $setting) {
+                putenv($setting === null ? 'MONCASH_SANDBOX' : "MONCASH_SANDBOX=$setting");
+                $repository->set('moncash', ['sandbox' => false]);
+                $provider->register();
+                $config = new Config($repository->get('moncash'));
+                self::assertSame(
+                    !in_array($setting, ['false', '0', 'off', 'no'], true),
+                    $config->needsSandboxMigration(),
+                    var_export($setting, true),
+                );
+            }
+
+            putenv('MONCASH_SANDBOX=true');
+            $repository->set('moncash', ['sandbox' => true]);
+            $provider->register();
+            self::assertFalse((new Config($repository->get('moncash')))->needsSandboxMigration());
+        } finally {
+            putenv($previous === false ? 'MONCASH_SANDBOX' : "MONCASH_SANDBOX=$previous");
+        }
+    }
+
+    public function test_gateway_bases_require_https_and_a_valid_host(): void
+    {
+        $base = require __DIR__ . '/../../config/moncash.php';
+        foreach (['sandbox' => true, 'live' => false] as $environment => $sandbox) {
+            $base['sandbox'] = $sandbox;
+            foreach (['api' => 'apiBaseUrl', 'redirect' => 'redirectPrefix'] as $key => $method) {
+                foreach (['http://example.test/Api', 'https:///Api', 'https://user:pass@example.test', 'https://example.test?x=1', 'https://example.test/#x'] as $url) {
+                    $base['endpoints'][$environment][$key] = $url;
+                    try {
+                        (new Config($base))->$method();
+                        self::fail("Invalid $environment $key accepted.");
+                    } catch (MoncashException $e) {
+                        self::assertStringNotContainsString($url, $e->getMessage());
+                    }
+                }
+            }
+            $base['endpoints'][$environment]['api'] = 'https://api.example.test:8443/Api/';
+            self::assertSame('https://api.example.test:8443/Api', (new Config($base))->apiBaseUrl());
+        }
+
+        $freshBase = require __DIR__ . '/../../config/moncash.php';
+        $validCustomRedirect = $freshBase;
+        $validCustomRedirect['paths']['redirect'] = '/Payment/Redirect?channel=web&token=';
+        self::assertStringEndsWith('/Payment/Redirect?channel=web&token=', (new Config($validCustomRedirect))->redirectPrefix());
+
+        foreach (['/Payment/Redirect', '/Payment/Redirect?token=preset', '/Payment/Redirect#frag?token='] as $badRedirectPath) {
+            $invalidRedirect = $freshBase;
+            $invalidRedirect['paths']['redirect'] = $badRedirectPath;
+            try {
+                (new Config($invalidRedirect))->redirectPrefix();
+                self::fail("Expected invalid redirect path `$badRedirectPath` to be rejected.");
+            } catch (MoncashException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
     public function test_token_cache_key_isolates_environment_and_hashes_client_id(): void
     {
         $base = require __DIR__ . '/../../config/moncash.php';
@@ -76,6 +147,24 @@ final class ConfigAndGuardTest extends TestCase
 
         self::assertNotSame($sandbox->tokenCacheKey(), $live->tokenCacheKey());
         self::assertStringNotContainsString('sensitive-client-id', $sandbox->tokenCacheKey());
+
+        $alternateHost = $base;
+        $alternateHost['sandbox'] = true;
+        $alternateHost['endpoints']['sandbox']['api'] = 'https://alt-sandbox.moncash.example.test/Api';
+        $altSandbox = new Config($alternateHost);
+
+        self::assertNotSame($sandbox->tokenCacheKey(), $altSandbox->tokenCacheKey());
+
+        foreach (['client_id' => 'clientId', 'secret_key' => 'secretKey'] as $credKey => $getter) {
+            $whitespaceCreds = $base;
+            $whitespaceCreds['credentials'][$credKey] = '   ';
+            try {
+                (new Config($whitespaceCreds))->$getter();
+                self::fail("Expected whitespace-only `$credKey` to be rejected.");
+            } catch (MoncashException) {
+                $this->addToAssertionCount(1);
+            }
+        }
     }
 
     public function test_guard_validates_identifiers_and_whole_amounts(): void
@@ -129,6 +218,8 @@ final class ConfigAndGuardTest extends TestCase
             fn () => new Order(150.99, 'ORD-42'),
             fn () => new Order(true, 'ORD-42'),
             fn () => new Order(0, 'ORD-42'),
+            fn () => new Order(500, ' ORD-42'),
+            fn () => new Order(500, 'ORD-42 '),
         ] as $invalidCall) {
             try {
                 $invalidCall();

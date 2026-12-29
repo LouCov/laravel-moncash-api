@@ -23,20 +23,28 @@ class UninstallCommand extends Command
     {
         $this->components->info('Uninstalling the MonCash API package...');
 
+        $failed = false;
+
         // 1. Remove published config.
         $config = config_path('moncash.php');
-        if (file_exists($config)) {
-            unlink($config);
-            $this->components->info('Removed config/moncash.php');
+        if (file_exists($config) || is_link($config)) {
+            if (@unlink($config) && !file_exists($config) && !is_link($config)) {
+                $this->components->info('Removed config/moncash.php');
+            } else {
+                $this->components->error('Could not remove config/moncash.php.');
+                $failed = true;
+            }
         } else {
             $this->components->warn('config/moncash.php not found — already removed or never published.');
         }
 
         // 2. Remove environment variables.
-        $sync   = new EnvFileSynchronizer($this->laravel->basePath());
+        $envPath = method_exists($this->laravel, 'environmentFilePath')
+            ? $this->laravel->environmentFilePath()
+            : null;
+        $sync   = new EnvFileSynchronizer($this->laravel->basePath(), $envPath);
         $report = $sync->unsync();
 
-        $failed = false;
         foreach ($sync->issues() as $file => $reason) {
             $this->components->warn("Skipped $file ($reason).");
             $failed = $failed || $reason !== 'missing';
@@ -56,8 +64,15 @@ class UninstallCommand extends Command
         }
 
         // 3. Remove the Composer hook so composer.json is left clean.
-        ComposerJsonEditor::removeUninstallHook($this->laravel->basePath());
-        $this->components->info('Removed pre-package-uninstall hook from composer.json.');
+        $hookStatus = ComposerJsonEditor::removeUninstallHook($this->laravel->basePath());
+        if ($hookStatus === ComposerJsonEditor::HOOK_REMOVED) {
+            $this->components->info('Removed pre-package-uninstall hook from composer.json.');
+        } elseif ($hookStatus === ComposerJsonEditor::HOOK_ABSENT) {
+            $this->components->warn('No pre-package-uninstall hook found in composer.json — already clean.');
+        } else {
+            $this->components->error('Could not update composer.json to remove pre-package-uninstall hook.');
+            $failed = true;
+        }
 
         if ($failed) {
             return self::FAILURE;

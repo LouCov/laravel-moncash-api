@@ -27,12 +27,12 @@ final class TransactionResponse
 
     public function transactionId(): ?string
     {
-        return self::nonEmptyString($this->payment['transaction_id'] ?? null);
+        return Guard::responseIdentifier($this->payment['transaction_id'] ?? null);
     }
 
     public function reference(): ?string
     {
-        return self::nonEmptyString($this->payment['reference'] ?? null);
+        return Guard::responseIdentifier($this->payment['reference'] ?? null);
     }
 
     /**
@@ -78,24 +78,17 @@ final class TransactionResponse
         mixed $expectedCost,
         ?string $expectedTransactionId = null,
     ): bool {
-        $trimmedReference = trim($expectedReference);
         $wholeExpectedCost = Guard::wholeAmount($expectedCost);
 
-        if (!$this->isSuccessful() || $trimmedReference === '' || $wholeExpectedCost === null || $wholeExpectedCost <= 0) {
+        if (!$this->isSuccessful() || $wholeExpectedCost === null || $wholeExpectedCost <= 0) {
             return false;
         }
 
-        if ($this->reference() !== $trimmedReference || $this->cost() !== $wholeExpectedCost) {
+        if ($this->reference() !== $expectedReference || $this->cost() !== $wholeExpectedCost) {
             return false;
         }
 
-        if ($expectedTransactionId === null) {
-            return true;
-        }
-
-        $trimmedTransactionId = trim($expectedTransactionId);
-
-        return $trimmedTransactionId !== '' && $this->transactionId() === $trimmedTransactionId;
+        return $expectedTransactionId === null || $this->transactionId() === $expectedTransactionId;
     }
 
     /**

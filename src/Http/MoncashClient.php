@@ -55,7 +55,7 @@ class MoncashClient
      */
     public function post(
         string $pathKey,
-        array $payload,
+        #[\SensitiveParameter] array $payload,
         ?Closure $validator = null,
         array $errorContext = [],
     ): array {
@@ -74,10 +74,10 @@ class MoncashClient
             // The token was revoked or expired before the gateway executed the
             // request (RFC 9110 §15.5.2): evict it only if another worker has
             // not already refreshed it, then replay once with a fresh token.
+            // `$requestSent` remains true so any subsequent failure on a
+            // non-idempotent operation still reports `isRetryable() === false`.
             if ($response->status() === 401) {
-                $requestSent = false;
                 $freshToken = $this->auth->refreshAccessTokenIfMatches($token);
-                $requestSent = true;
                 $response = $this->send($pathKey, $url, $payload, $freshToken);
 
                 if ($response->status() === 401) {
@@ -89,39 +89,7 @@ class MoncashClient
                 }
             }
 
-            if (!$response->successful()) {
-                throw new MoncashRequestException(
-                    "MonCash request to `$pathKey` failed with HTTP status {$response->status()}.",
-                    code: $response->status(),
-                    context: ResponseContext::fromResponse($response),
-                );
-            }
-
-            $data = json_decode($response->body(), true);
-
-            if (!is_array($data)) {
-                throw new MoncashRequestException(
-                    "MonCash request to `$pathKey` returned a non-JSON response.",
-                    code: $response->status(),
-                    context: ResponseContext::fromResponse($response),
-                );
-            }
-
-            if ($validator !== null) {
-                try {
-                    $validator($data);
-                } catch (MoncashException $e) {
-                    if ($e->statusCode() === null) {
-                        throw new MoncashRequestException(
-                            $e->getMessage(),
-                            code: $response->status(),
-                            context: $e->context(),
-                        );
-                    }
-
-                    throw $e;
-                }
-            }
+            $data = $this->validatedResponse($response, $pathKey, $validator);
         } catch (MoncashException $e) {
             if ($errorContext !== []) {
                 $e->withContext($errorContext);
@@ -175,38 +143,7 @@ class MoncashClient
                 }
             }
 
-            if (!$response->successful()) {
-                throw new MoncashRequestException(
-                    "MonCash request to `$pathKey` failed with HTTP status {$response->status()}.",
-                    code: $response->status(),
-                    context: ResponseContext::fromResponse($response),
-                );
-            }
-
-            $data = json_decode($response->body(), true);
-            if (!is_array($data)) {
-                throw new MoncashRequestException(
-                    "MonCash request to `$pathKey` returned a non-JSON response.",
-                    code: $response->status(),
-                    context: ResponseContext::fromResponse($response),
-                );
-            }
-
-            if ($validator !== null) {
-                try {
-                    $validator($data);
-                } catch (MoncashException $e) {
-                    if ($e->statusCode() === null) {
-                        throw new MoncashRequestException(
-                            $e->getMessage(),
-                            code: $response->status(),
-                            context: $e->context(),
-                        );
-                    }
-
-                    throw $e;
-                }
-            }
+            $data = $this->validatedResponse($response, $pathKey, $validator);
         } catch (MoncashException $e) {
             $this->dispatch(new MoncashRequestFailed(
                 $pathKey, $url, $e->statusCode(), self::elapsedMs($startedAt), $this->config->isSandbox(), $e,
@@ -218,6 +155,73 @@ class MoncashClient
         $this->dispatch(new MoncashRequestSucceeded(
             $pathKey, $url, $response->status(), self::elapsedMs($startedAt), $this->config->isSandbox(),
         ));
+
+        return $data;
+    }
+
+    /**
+     * @param (Closure(array<string, mixed>): void)|null $validator
+     * @return array<string, mixed>
+     */
+    private function validatedResponse(
+        #[\SensitiveParameter] Response $response,
+        string $pathKey,
+        ?Closure $validator,
+    ): array
+    {
+        if (!$response->successful()) {
+            throw new MoncashRequestException(
+                "MonCash request to `$pathKey` failed with HTTP status {$response->status()}.",
+                code: $response->status(),
+                context: ResponseContext::fromResponse($response),
+            );
+        }
+
+        $data = json_decode($response->body(), true, flags: JSON_BIGINT_AS_STRING);
+
+        if (!is_array($data)) {
+            throw new MoncashRequestException(
+                "MonCash request to `$pathKey` returned a non-JSON response.",
+                code: $response->status(),
+                context: ResponseContext::fromResponse($response),
+            );
+        }
+
+        // MonCash reports 202 for a new checkout and 200 for the other operations.
+        // Some responses omit these fields. Never accept a contradictory value.
+        $expectedStatus = $pathKey === 'create_payment' ? 202 : 200;
+        if (array_key_exists('status', $data) && !in_array($data['status'], [$expectedStatus, (string) $expectedStatus], true)) {
+            throw new MoncashRequestException(
+                "Unexpected MonCash response status for `$pathKey`.",
+                code: $response->status(),
+                context: ResponseContext::redact($data),
+            );
+        }
+
+        if (array_key_exists('mode', $data)
+            && (!is_string($data['mode']) || strtolower($data['mode']) !== $this->config->environmentName())) {
+            throw new MoncashRequestException(
+                "MonCash response mode does not match the configured environment for `$pathKey`.",
+                code: $response->status(),
+                context: ResponseContext::redact($data),
+            );
+        }
+
+        if ($validator !== null) {
+            try {
+                $validator($data);
+            } catch (MoncashException $e) {
+                if ($e->statusCode() === null) {
+                    throw new MoncashRequestException(
+                        $e->getMessage(),
+                        code: $response->status(),
+                        context: $e->context(),
+                    );
+                }
+
+                throw $e;
+            }
+        }
 
         return $data;
     }
@@ -262,7 +266,7 @@ class MoncashClient
     private function send(
         string $pathKey,
         string $url,
-        array $payload,
+        #[\SensitiveParameter] array $payload,
         #[\SensitiveParameter] string $token,
     ): Response {
         try {

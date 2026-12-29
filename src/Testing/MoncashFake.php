@@ -6,6 +6,9 @@ use Closure;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 use LouCov\LaravelMonCashApi\Contracts\MoncashGateway;
+use LouCov\LaravelMonCashApi\Exceptions\AuthenticationException;
+use LouCov\LaravelMonCashApi\Exceptions\MoncashConnectionException;
+use LouCov\LaravelMonCashApi\Exceptions\MoncashException;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException;
 use LouCov\LaravelMonCashApi\Models\Order;
 use LouCov\LaravelMonCashApi\Models\PaymentToken;
@@ -46,29 +49,29 @@ final class MoncashFake implements MoncashGateway
     /** @var list<array{method: string, args: array<string, mixed>}> */
     private array $recorded = [];
 
-    /** @var array<string, TransferStatusResponse|Throwable> */
+    /** @var array<string, TransferStatusResponse|Throwable|Closure> */
     private array $transferStatuses = [];
 
-    private ?PrefundedBalanceResponse $balanceResponse = null;
+    private PrefundedBalanceResponse|Throwable|Closure|null $balanceResponse = null;
 
-    /** @var array<string, CustomerStatusResponse> */
+    /** @var array<string, CustomerStatusResponse|Throwable|Closure> */
     private array $customerStatuses = [];
 
-    public function fakeTransferStatus(string $reference, TransferStatusResponse $response): self
+    public function fakeTransferStatus(string $reference, TransferStatusResponse|Throwable|Closure $response): self
     {
         $this->transferStatuses[$reference] = $response;
 
         return $this;
     }
 
-    public function fakeBalance(PrefundedBalanceResponse $response): self
+    public function fakeBalance(PrefundedBalanceResponse|Throwable|Closure $response): self
     {
         $this->balanceResponse = $response;
 
         return $this;
     }
 
-    public function fakeCustomerStatus(string $account, CustomerStatusResponse $response): self
+    public function fakeCustomerStatus(string $account, CustomerStatusResponse|Throwable|Closure $response): self
     {
         $this->customerStatuses[$account] = $response;
 
@@ -126,7 +129,11 @@ final class MoncashFake implements MoncashGateway
         $order = Order::fromAmount($amount, $orderId);
         $this->record('payment', ['amount' => $order->amount, 'orderId' => $order->orderId]);
 
-        return $this->resolve($this->payment, [$order->amount, $order->orderId], fn () => self::paymentResponse());
+        try {
+            return $this->resolve($this->payment, [$order->amount, $order->orderId], fn () => self::paymentResponse());
+        } catch (MoncashException $e) {
+            throw self::enrichSimulatedWriteException($e);
+        }
     }
 
     public function paymentDetailsByTransactionId(string $transactionId): TransactionResponse
@@ -177,29 +184,50 @@ final class MoncashFake implements MoncashGateway
             'reference' => $dto->reference,
         ]);
 
-        return $this->resolve(
-            $this->transferResponse,
-            [$dto->amount, $dto->receiver, $dto->desc, $dto->reference],
-            fn () => self::transferResponse($dto->amount, $dto->receiver, reference: $dto->reference),
-        );
+        try {
+            return $this->resolve(
+                $this->transferResponse,
+                [$dto->amount, $dto->receiver, $dto->desc, $dto->reference],
+                fn () => self::transferResponse($dto->amount, $dto->receiver, reference: $dto->reference),
+            );
+        } catch (MoncashException $e) {
+            throw self::enrichSimulatedWriteException($e, ['transfer_reference' => $dto->reference]);
+        }
     }
 
     public function transferStatus(string $reference): TransferStatusResponse
     {
-        Guard::identifier($reference, 'Transfer reference');
+        Guard::identifier($reference, 'Transfer reference', Receiver::REFERENCE_MAX_LENGTH);
+        $this->record('transferStatus', ['reference' => $reference]);
 
-        return $this->transferStatuses[$reference] ?? new TransferStatusResponse('not found', ['transStatus' => 'not found']);
+        return $this->resolve(
+            $this->transferStatuses[$reference] ?? null,
+            [$reference],
+            fn () => throw self::notFound('Transfer not found'),
+        );
     }
 
     public function prefundedBalance(): PrefundedBalanceResponse
     {
-        return $this->balanceResponse ?? new PrefundedBalanceResponse(['balance' => 0.0, 'message' => 'successful'], []);
+        $this->record('prefundedBalance', []);
+
+        return $this->resolve(
+            $this->balanceResponse,
+            [],
+            fn () => new PrefundedBalanceResponse(['balance' => 0.0, 'message' => 'successful'], []),
+        );
     }
 
     public function customerStatus(string $account): CustomerStatusResponse
     {
         Guard::phoneNumber($account, 'Customer account');
-        return $this->customerStatuses[$account] ?? new CustomerStatusResponse(null, [], []);
+        $this->record('customerStatus', ['account' => $account]);
+
+        return $this->resolve(
+            $this->customerStatuses[$account] ?? null,
+            [$account],
+            fn () => new CustomerStatusResponse(null, [], []),
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -283,14 +311,14 @@ final class MoncashFake implements MoncashGateway
 
     /**
      * Exception matching what the real gateway returns for an unknown
-     * order / transaction (HTTP 404).
+     * order, transaction or transfer (HTTP 404).
      */
-    public static function notFound(): MoncashRequestException
+    public static function notFound(string $message = 'Payment not found'): MoncashRequestException
     {
         return new MoncashRequestException(
             'MonCash request failed with HTTP status 404.',
             code: 404,
-            context: ['status' => 404, 'error' => 'Not Found', 'message' => 'Payment not found'],
+            context: ['status' => 404, 'error' => 'Not Found', 'message' => $message],
         );
     }
 
@@ -351,9 +379,32 @@ final class MoncashFake implements MoncashGateway
         );
     }
 
+    public function assertTransferStatusChecked(?string $reference = null): void
+    {
+        Assert::assertNotEmpty(
+            $this->matching('transferStatus', $reference === null ? null : fn (string $ref): bool => $ref === $reference),
+            'The expected MonCash transfer status check was not performed.',
+        );
+    }
+
+    public function assertPrefundedBalanceChecked(): void
+    {
+        Assert::assertNotEmpty($this->recorded('prefundedBalance'), 'The MonCash prefunded balance was not checked.');
+    }
+
+    public function assertCustomerStatusChecked(?string $account = null): void
+    {
+        Assert::assertNotEmpty(
+            $this->matching('customerStatus', $account === null ? null : fn (string $number): bool => $number === $account),
+            'The expected MonCash customer status check was not performed.',
+        );
+    }
+
     public function assertNothingSent(): void
     {
-        Assert::assertEmpty($this->recorded, 'Unexpected MonCash calls were made: ' . json_encode(array_column($this->recorded, 'method')));
+        $methods = array_column($this->recorded, 'method');
+
+        Assert::assertEmpty($this->recorded, 'Unexpected MonCash calls were made: ' . json_encode($methods));
     }
 
     /**
@@ -410,5 +461,47 @@ final class MoncashFake implements MoncashGateway
         }
 
         return $stub ?? $default();
+    }
+
+    /**
+     * Produce a fresh exception instance per simulated write call so reusing a
+     * single stubbed exception across multiple `transfer()` or `payment()`
+     * calls never mutates previously caught exceptions.
+     *
+     * @param array<string, mixed> $extraContext
+     */
+    private static function enrichSimulatedWriteException(MoncashException $e, array $extraContext = []): MoncashException
+    {
+        $context = $extraContext + $e->context();
+
+        $copy = match (true) {
+            $e instanceof MoncashConnectionException => new MoncashConnectionException(
+                $e->getMessage(),
+                (int) $e->getCode(),
+                $e->getPrevious(),
+                $context,
+                retryable: false,
+            ),
+            $e instanceof AuthenticationException => new AuthenticationException(
+                $e->getMessage(),
+                (int) $e->getCode(),
+                $e->getPrevious(),
+                $context,
+            ),
+            $e instanceof MoncashRequestException => new MoncashRequestException(
+                $e->getMessage(),
+                (int) $e->getCode(),
+                $e->getPrevious(),
+                $context,
+            ),
+            default => new MoncashException(
+                $e->getMessage(),
+                (int) $e->getCode(),
+                $e->getPrevious(),
+                $context,
+            ),
+        };
+
+        return $copy->markNonRetryable();
     }
 }

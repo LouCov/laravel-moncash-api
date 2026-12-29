@@ -48,11 +48,13 @@ final class EnvFileSynchronizer
         'MONCASH_EVENTS',
     ];
 
-    /** @var list<string> */
-    private const TARGET_FILES = ['.env', '.env.example'];
+    private const DEFAULT_ENV_FILE = '.env';
+    private const EXAMPLE_ENV_FILE = '.env.example';
 
     /** @var array<string, string> */
     private array $issues = [];
+
+    private readonly string $activeEnvPath;
 
     /** @return array<string, string> Missing or inaccessible files from the last run. */
     public function issues(): array
@@ -63,18 +65,23 @@ final class EnvFileSynchronizer
     /** @return list<string> */
     private function skipped(string $path, string $reason): array
     {
-        $this->issues[basename($path)] = $reason;
+        $this->issues[$this->displayLabel($path)] = $reason;
 
         return [];
     }
 
-    public function __construct(private readonly string $basePath)
-    {
+    public function __construct(
+        private readonly string $basePath,
+        ?string $environmentFilePath = null,
+    ) {
+        $this->activeEnvPath = $environmentFilePath !== null && trim($environmentFilePath) !== ''
+            ? $environmentFilePath
+            : $this->basePath . DIRECTORY_SEPARATOR . self::DEFAULT_ENV_FILE;
     }
 
     /**
-     * Synchronize the env files. Returns, per file, the list of keys that
-     * were freshly added.
+     * Synchronize the active environment file and `.env.example`.
+     * Returns, per file, the list of keys that were freshly added.
      *
      * @return array<string, list<string>>
      */
@@ -83,11 +90,10 @@ final class EnvFileSynchronizer
         $this->issues = [];
         $report = [];
 
-        foreach (self::TARGET_FILES as $file) {
-            $path = $this->basePath . DIRECTORY_SEPARATOR . $file;
+        foreach ($this->targetPaths(includeExampleAlways: true) as $path) {
             $added = $this->syncFile($path);
             if ($added !== []) {
-                $report[$file] = $added;
+                $report[$this->displayLabel($path)] = $added;
             }
         }
 
@@ -95,8 +101,9 @@ final class EnvFileSynchronizer
     }
 
     /**
-     * Remove all MonCash environment variables from the env files.
-     * Returns, per file, the list of keys that were removed.
+     * Remove all MonCash environment variables from the active environment file
+     * (and `.env.example` only when targeting the default `.env` file, so
+     * running `moncash:uninstall --env=testing` never touches `.env` or `.env.example`).
      *
      * @return array<string, list<string>>
      */
@@ -105,15 +112,41 @@ final class EnvFileSynchronizer
         $this->issues = [];
         $report = [];
 
-        foreach (self::TARGET_FILES as $file) {
-            $path    = $this->basePath . DIRECTORY_SEPARATOR . $file;
+        foreach ($this->targetPaths(includeExampleAlways: false) as $path) {
             $removed = $this->unsyncFile($path);
             if ($removed !== []) {
-                $report[$file] = $removed;
+                $report[$this->displayLabel($path)] = $removed;
             }
         }
 
         return $report;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function targetPaths(bool $includeExampleAlways): array
+    {
+        $defaultEnvPath = $this->basePath . DIRECTORY_SEPARATOR . self::DEFAULT_ENV_FILE;
+        $examplePath    = $this->basePath . DIRECTORY_SEPARATOR . self::EXAMPLE_ENV_FILE;
+        $isDefaultEnv   = $this->activeEnvPath === $defaultEnvPath;
+
+        $paths = [$this->activeEnvPath];
+
+        if (($includeExampleAlways || $isDefaultEnv) && $this->activeEnvPath !== $examplePath) {
+            $paths[] = $examplePath;
+        }
+
+        return $paths;
+    }
+
+    private function displayLabel(string $path): string
+    {
+        $prefix = rtrim($this->basePath, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+
+        return str_starts_with($path, $prefix)
+            ? substr($path, strlen($prefix))
+            : $path;
     }
 
     /**
@@ -161,22 +194,64 @@ final class EnvFileSynchronizer
             );
             $removed = [];
 
-            // Split preserving \r\n and \n equally.
-            $lines    = preg_split('/(?<=\n)/', $content) ?: [];
-            $filtered = [];
+            // Split preserving \r\n and \n equally, and track multiline quoted
+            // values so removing `MONCASH_*="line1\nline2"` never leaves orphan
+            // lines (and multiline values of unrelated keys are kept intact).
+            $lines             = preg_split('/(?<=\n)/', $content) ?: [];
+            $filtered          = [];
+            $activeQuote       = null;
+            $skippingMultiline = false;
+            $escaped           = false;
 
             foreach ($lines as $line) {
-                $matched = false;
+                if ($activeQuote !== null) {
+                    if (!$skippingMultiline) {
+                        $filtered[] = $line;
+                    }
+
+                    if (self::hasClosingQuote($line, $activeQuote, $escaped)) {
+                        $activeQuote       = null;
+                        $skippingMultiline = false;
+                        $escaped           = false;
+                    }
+
+                    continue;
+                }
+
+                $matched    = false;
+                $matchedRhs = '';
                 foreach ($keys as $key) {
-                    if (preg_match('/^[ \t]*(?:export[ \t]+)?' . preg_quote($key, '/') . '[ \t]*=/', $line)) {
-                        $removed[] = $key;
-                        $matched   = true;
+                    if (preg_match(self::assignmentPattern($key), $line, $m) === 1) {
+                        $removed[]  = $key;
+                        $matched    = true;
+                        $matchedRhs = $m[1];
                         break;
                     }
                 }
-                if (!$matched) {
-                    $filtered[] = $line;
+
+                if ($matched) {
+                    $unclosed = self::detectUnclosedQuote($matchedRhs, $escaped);
+                    if ($unclosed !== null) {
+                        $activeQuote       = $unclosed;
+                        $skippingMultiline = true;
+                    }
+
+                    continue;
                 }
+
+                $filtered[] = $line;
+
+                if (preg_match(self::ANY_ASSIGNMENT_PATTERN, $line, $m) === 1) {
+                    $unclosed = self::detectUnclosedQuote($m[1], $escaped);
+                    if ($unclosed !== null) {
+                        $activeQuote       = $unclosed;
+                        $skippingMultiline = false;
+                    }
+                }
+            }
+
+            if ($activeQuote !== null) {
+                return $this->skipped($path, 'unterminated quoted value');
             }
 
             if ($removed === []) {
@@ -220,7 +295,12 @@ final class EnvFileSynchronizer
                 return $this->skipped($path, 'could not read file');
             }
 
-            $missing = $this->missingVariables($content);
+            $unterminated = false;
+            $missing = $this->missingVariables($content, $unterminated);
+            if ($unterminated) {
+                return $this->skipped($path, 'unterminated quoted value');
+            }
+
             if ($missing === []) {
                 return [];
             }
@@ -239,21 +319,70 @@ final class EnvFileSynchronizer
         }
     }
 
+    private const ANY_ASSIGNMENT_PATTERN = '/^[ \t]*(?:export[ \t]+)?(?:"[A-Za-z_][A-Za-z0-9_.]*"|\'[A-Za-z_][A-Za-z0-9_.]*\'|[A-Za-z_][A-Za-z0-9_.]*)[ \t]*=(.*)$/s';
+
     /**
      * @return list<array{key: string, default: string, required: bool}>
      */
-    private function missingVariables(string $content): array
+    private function missingVariables(string $content, bool &$unterminated = false): array
     {
-        $missing = [];
+        $lines       = preg_split('/(?<=\n)/', $content) ?: [];
+        $activeQuote = null;
+        $escaped     = false;
+        $declared    = [];
 
+        foreach ($lines as $line) {
+            if ($activeQuote !== null) {
+                if (self::hasClosingQuote($line, $activeQuote, $escaped)) {
+                    $activeQuote = null;
+                    $escaped     = false;
+                }
+
+                continue;
+            }
+
+            $rhs = null;
+            foreach (self::VARIABLES as $variable) {
+                if (preg_match(self::assignmentPattern($variable['key']), $line, $m) === 1) {
+                    $declared[$variable['key']] = true;
+                    $rhs = $m[1];
+                    break;
+                }
+            }
+
+            if ($rhs === null && preg_match(self::ANY_ASSIGNMENT_PATTERN, $line, $m) === 1) {
+                $rhs = $m[1];
+            }
+
+            if ($rhs !== null) {
+                $unclosed = self::detectUnclosedQuote($rhs, $escaped);
+                if ($unclosed !== null) {
+                    $activeQuote = $unclosed;
+                }
+            }
+        }
+
+        if ($activeQuote !== null) {
+            $unterminated = true;
+
+            return [];
+        }
+
+        $missing = [];
         foreach (self::VARIABLES as $variable) {
-            $pattern = '/^[ \t]*(?:export[ \t]+)?' . preg_quote($variable['key'], '/') . '[ \t]*=/m';
-            if (!preg_match($pattern, $content)) {
+            if (!isset($declared[$variable['key']])) {
                 $missing[] = $variable;
             }
         }
 
         return $missing;
+    }
+
+    private static function assignmentPattern(string $key): string
+    {
+        $quoted = preg_quote($key, '/');
+
+        return '/^[ \t]*(?:export[ \t]+)?(?:"' . $quoted . '"|\'' . $quoted . '\'|' . $quoted . ')[ \t]*=(.*)$/s';
     }
 
     /**
@@ -377,5 +506,49 @@ final class EnvFileSynchronizer
         }
 
         return true;
+    }
+
+    private static function detectUnclosedQuote(string $rhs, bool &$escaped): ?string
+    {
+        $trimmed = ltrim($rhs, " \t");
+        if ($trimmed === '') {
+            return null;
+        }
+
+        $quote = $trimmed[0];
+        // Match vlucas/phpdotenv: only `"` and `'` enter a multiline quoted state.
+        if ($quote !== '"' && $quote !== '\'') {
+            return null;
+        }
+
+        $escaped = false;
+
+        return self::hasClosingQuote(substr($trimmed, 1), $quote, $escaped) ? null : $quote;
+    }
+
+    private static function hasClosingQuote(string $segment, string $quote, bool &$escaped): bool
+    {
+        $supportsEscapes = $quote !== '\'';
+        $length = strlen($segment);
+
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $segment[$i];
+
+            if ($supportsEscapes && $escaped) {
+                $escaped = false;
+                continue;
+            }
+
+            if ($supportsEscapes && $ch === '\\') {
+                $escaped = true;
+                continue;
+            }
+
+            if ($ch === $quote) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

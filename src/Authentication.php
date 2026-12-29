@@ -92,13 +92,48 @@ class Authentication
     }
 
     /**
-     * Discard the cached token and fetch a brand new one.
+     * Request a fresh OAuth access token directly from the gateway without
+     * reading, evicting, or overwriting the shared token cache (used by
+     * `moncash:health` so diagnostics during an outage never invalidate a
+     * still-valid cached token).
+     */
+    public function probeAccessToken(): string
+    {
+        $this->config->assertEnvironmentIsAllowed();
+
+        return $this->issueWithoutCaching();
+    }
+
+    /**
+     * Fetch a brand new access token from the gateway and atomically replace
+     * the cached entry only after a valid replacement token is obtained.
      */
     public function refreshAccessToken(): string
     {
-        $this->forgetAccessToken();
+        $this->config->assertEnvironmentIsAllowed();
 
-        return $this->getAccessToken();
+        $store = $this->cacheStore();
+        if ($store === null) {
+            return $this->issueWithoutCaching();
+        }
+
+        $key = $this->config->tokenCacheKey();
+        $lockProvider = $store->getStore();
+
+        if (!$lockProvider instanceof LockProvider) {
+            return $this->issueAndCache($store, $key);
+        }
+
+        try {
+            return $lockProvider->lock($key . ':lock', $this->lockHoldSeconds())
+                ->block($this->config->tokenCacheLockSeconds(), fn (): string => $this->issueAndCache($store, $key));
+        } catch (LockTimeoutException) {
+            return $this->issueWithoutCaching();
+        } catch (MoncashException $e) {
+            throw $e;
+        } catch (Throwable) {
+            throw new AuthenticationException('MonCash token cache lock error.');
+        }
     }
 
     /**
@@ -290,7 +325,10 @@ class Authentication
                 throw new AuthenticationException(
                     'MonCash authentication response did not contain an access_token.',
                     code: $response->status(),
-                    context: ResponseContext::fromResponse($response),
+                    context: [
+                        'http_status'  => $response->status(),
+                        'content_type' => ResponseContext::sanitizeText($response->header('Content-Type')) ?: null,
+                    ],
                 );
             }
 
@@ -364,7 +402,11 @@ class Authentication
             throw new AuthenticationException('Unable to read cached MonCash access token.');
         }
 
-        return is_string($cached) && $cached !== '' ? $cached : null;
+        if (!is_string($cached) || $cached === '') {
+            return null;
+        }
+
+        return $this->decryptTokenFromCache($key, $cached);
     }
 
     private function writeCachedToken(
@@ -373,11 +415,74 @@ class Authentication
         #[\SensitiveParameter] string $token,
         int $ttl,
     ): bool {
+        $encrypted = $this->encryptTokenForCache($key, $token);
+
         try {
-            return $store->put($key, $token, $ttl) === true;
+            return $store->put($key, $encrypted, $ttl) === true;
         } catch (Throwable) {
             throw new AuthenticationException('Unable to store MonCash access token in cache.');
         }
+    }
+
+    /**
+     * Encrypt the bearer token with AEAD keyed from `secretKey()` and bound to
+     * `$key` so plaintext tokens never appear at rest in Redis/DB or in native
+     * Laravel cache events (`WritingKey`, `KeyWritten`, `CacheHit` / Telescope).
+     */
+    private function encryptTokenForCache(string $key, #[\SensitiveParameter] string $token): string
+    {
+        $derivedKey = hash_hmac('sha256', 'moncash-oauth-cache-v1|' . $key, $this->config->secretKey(), true);
+
+        if (function_exists('sodium_crypto_secretbox')) {
+            $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+            $cipher = sodium_crypto_secretbox($token, $nonce, $derivedKey);
+
+            return 'mc1:s:' . base64_encode($nonce . $cipher);
+        }
+
+        $iv = random_bytes(12);
+        $tag = '';
+        $cipher = openssl_encrypt($token, 'aes-256-gcm', $derivedKey, OPENSSL_RAW_DATA, $iv, $tag, $key, 16);
+
+        if (!is_string($cipher) || strlen($tag) !== 16) {
+            throw new AuthenticationException('Unable to encrypt MonCash access token for cache.');
+        }
+
+        return 'mc1:g:' . base64_encode($iv . $tag . $cipher);
+    }
+
+    private function decryptTokenFromCache(string $key, #[\SensitiveParameter] string $payload): ?string
+    {
+        $derivedKey = hash_hmac('sha256', 'moncash-oauth-cache-v1|' . $key, $this->config->secretKey(), true);
+
+        if (str_starts_with($payload, 'mc1:s:') && function_exists('sodium_crypto_secretbox_open')) {
+            $raw = base64_decode(substr($payload, 6), true);
+            if (!is_string($raw) || strlen($raw) <= SODIUM_CRYPTO_SECRETBOX_NONCEBYTES) {
+                return null;
+            }
+
+            $nonce = substr($raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+            $cipher = substr($raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+            $plain = sodium_crypto_secretbox_open($cipher, $nonce, $derivedKey);
+
+            return is_string($plain) && $plain !== '' ? $plain : null;
+        }
+
+        if (str_starts_with($payload, 'mc1:g:')) {
+            $raw = base64_decode(substr($payload, 6), true);
+            if (!is_string($raw) || strlen($raw) <= 28) {
+                return null;
+            }
+
+            $iv = substr($raw, 0, 12);
+            $tag = substr($raw, 12, 16);
+            $cipher = substr($raw, 28);
+            $plain = openssl_decrypt($cipher, 'aes-256-gcm', $derivedKey, OPENSSL_RAW_DATA, $iv, $tag, $key);
+
+            return is_string($plain) && $plain !== '' ? $plain : null;
+        }
+
+        return null;
     }
 
     private function dispatch(object $event): void

@@ -32,7 +32,7 @@ class PaymentService
         $data = $this->client->post(
             'create_payment',
             $order->toArray(),
-            validator: static function (array $payload) use ($timezone, &$paymentToken): void {
+            validator: static function (#[\SensitiveParameter] array $payload) use ($timezone, &$paymentToken): void {
                 $receivedAt = Carbon::now();
                 $rawToken = $payload['payment_token'] ?? null;
                 $token = is_array($rawToken) ? ($rawToken['token'] ?? null) : null;
@@ -44,10 +44,8 @@ class PaymentService
                     );
                 }
 
-                foreach (['mode', 'path'] as $field) {
-                    if (isset($payload[$field]) && !is_string($payload[$field])) {
-                        throw new MoncashRequestException("Invalid CreatePayment `$field` field.");
-                    }
+                if (isset($payload['path']) && !is_string($payload['path'])) {
+                    throw new MoncashRequestException('Invalid CreatePayment `path` field.');
                 }
 
                 $created = $rawToken['created'] ?? null;
@@ -76,11 +74,10 @@ class PaymentService
 
         /** @var array<string, mixed> $rawToken */
         $rawToken = (array) $data['payment_token'];
-        $tokenString = trim((string) $rawToken['token']);
         $paymentToken ??= PaymentToken::fromArray($rawToken, Carbon::now(), $timezone);
 
         return new PaymentResponse(
-            redirectUrl: $redirect . rawurlencode($tokenString),
+            redirectUrl: $redirect . rawurlencode($paymentToken->token),
             paymentToken: $paymentToken,
             mode: (string) ($data['mode'] ?? ''),
             path: (string) ($data['path'] ?? ''),
