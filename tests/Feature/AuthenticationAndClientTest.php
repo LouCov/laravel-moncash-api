@@ -720,4 +720,34 @@ final class AuthenticationAndClientTest extends TestCase
         Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/v1/CustomerStatus'));
         Http::assertNotSent(fn (Request $request): bool => str_ends_with($request->url(), '/v1/Transfert'));
     }
+
+    public function test_prefunded_get_refreshes_on_401_and_emits_failed_event_for_invalid_payload(): void
+    {
+        Event::fake([MoncashRequestFailed::class, MoncashRequestSucceeded::class]);
+        $oauthCalls = 0;
+        Http::fake([
+            '*/Api/oauth/token' => function () use (&$oauthCalls) {
+                $oauthCalls++;
+
+                return Http::response(['access_token' => 'get-token-' . $oauthCalls, 'expires_in' => 59], 200);
+            },
+            '*/Api/v1/PrefundedBalance' => Http::sequence()
+                ->push(['error' => 'invalid_token'], 401)
+                ->push(['balance' => ['balance' => 123.5, 'message' => 'successful']], 200)
+                ->push(['balance' => []], 200),
+        ]);
+
+        self::assertSame(123.5, MoncashApi::prefundedBalance()->amount());
+        self::assertSame(2, $oauthCalls);
+
+        try {
+            MoncashApi::prefundedBalance();
+            self::fail('Expected malformed GET response to throw.');
+        } catch (MoncashRequestException $e) {
+            self::assertSame(200, $e->statusCode());
+        }
+
+        Event::assertDispatched(MoncashRequestFailed::class, fn (MoncashRequestFailed $e): bool => $e->endpoint === 'prefunded_balance' && $e->status === 200);
+        Event::assertDispatched(MoncashRequestSucceeded::class, fn (MoncashRequestSucceeded $e): bool => $e->endpoint === 'prefunded_balance' && $e->status === 200);
+    }
 }

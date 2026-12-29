@@ -153,36 +153,94 @@ class MoncashClient
      */
     public function get(string $pathKey, ?Closure $validator = null): array
     {
-        $url = $this->config->apiBaseUrl() . $this->config->path($pathKey);
-        $this->config->assertEnvironmentIsAllowed();
-        $token = $this->auth->getAccessToken();
+        $url = '';
+        $startedAt = hrtime(true);
+
         try {
-            $response = RequestBuilder::for($this->http, $this->config, $pathKey)
-                ->withToken($token)->get($url);
+            $url = $this->config->apiBaseUrl() . $this->config->path($pathKey);
+            $this->config->assertEnvironmentIsAllowed();
+            $token = $this->auth->getAccessToken();
+            $response = $this->sendGet($pathKey, $url, $token);
+
+            if ($response->status() === 401) {
+                $freshToken = $this->auth->refreshAccessTokenIfMatches($token);
+                $response = $this->sendGet($pathKey, $url, $freshToken);
+
+                if ($response->status() === 401) {
+                    try {
+                        $this->auth->forgetAccessTokenIfMatches($freshToken);
+                    } catch (MoncashException) {
+                        // Preserve the final gateway rejection if cache cleanup fails.
+                    }
+                }
+            }
+
+            if (!$response->successful()) {
+                throw new MoncashRequestException(
+                    "MonCash request to `$pathKey` failed with HTTP status {$response->status()}.",
+                    code: $response->status(),
+                    context: ResponseContext::fromResponse($response),
+                );
+            }
+
+            $data = json_decode($response->body(), true);
+            if (!is_array($data)) {
+                throw new MoncashRequestException(
+                    "MonCash request to `$pathKey` returned a non-JSON response.",
+                    code: $response->status(),
+                    context: ResponseContext::fromResponse($response),
+                );
+            }
+
+            if ($validator !== null) {
+                try {
+                    $validator($data);
+                } catch (MoncashException $e) {
+                    if ($e->statusCode() === null) {
+                        throw new MoncashRequestException(
+                            $e->getMessage(),
+                            code: $response->status(),
+                            context: $e->context(),
+                        );
+                    }
+
+                    throw $e;
+                }
+            }
+        } catch (MoncashException $e) {
+            $this->dispatch(new MoncashRequestFailed(
+                $pathKey, $url, $e->statusCode(), self::elapsedMs($startedAt), $this->config->isSandbox(), $e,
+            ));
+
+            throw $e;
+        }
+
+        $this->dispatch(new MoncashRequestSucceeded(
+            $pathKey, $url, $response->status(), self::elapsedMs($startedAt), $this->config->isSandbox(),
+        ));
+
+        return $data;
+    }
+
+    /**
+     * @throws MoncashConnectionException
+     */
+    private function sendGet(string $pathKey, string $url, #[\SensitiveParameter] string $token): Response
+    {
+        try {
+            return RequestBuilder::for($this->http, $this->config, $pathKey)
+                ->withToken($token)
+                ->get($url);
         } catch (ConnectionException $e) {
             throw new MoncashConnectionException(
                 "Unable to reach MonCash endpoint `$url`: " . ResponseContext::sanitizeText($e->getMessage()),
-                retryable: true,
+                retryable: $this->config->isIdempotent($pathKey),
             );
-        }
-
-        if (!$response->successful()) {
+        } catch (Throwable $e) {
             throw new MoncashRequestException(
-                "MonCash request to `$pathKey` failed with HTTP status {$response->status()}.",
-                code: $response->status(),
-                context: ResponseContext::fromResponse($response),
+                "Unexpected error while calling MonCash endpoint `$url`: " . ResponseContext::sanitizeText($e->getMessage()),
             );
         }
-
-        $data = json_decode($response->body(), true);
-        if (!is_array($data)) {
-            throw new MoncashRequestException("MonCash request to `$pathKey` returned a non-JSON response.", code: $response->status());
-        }
-
-        $validator?->__invoke($data);
-        $this->dispatch(new MoncashRequestSucceeded($pathKey, $url, $response->status(), 0, $this->config->isSandbox()));
-
-        return $data;
     }
 
     /**
