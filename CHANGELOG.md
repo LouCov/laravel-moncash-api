@@ -1,5 +1,23 @@
 # Changelog
 
+## v4.0.0
+
+### Added
+- Transfer status lookup, prefunded balance lookup, and MonCash customer status lookup.
+- Legacy v3 config detection that blocks ambiguous live mode until operators review their sandbox setting.
+- Strict MonCash payment-token date parsing and improved `.env` installer failure reporting.
+
+### Changed
+- `MoncashGateway` now uses `mixed` amounts and includes prefunded endpoints. Custom implementations must adopt the v4 contract.
+- Supported runtime is PHP 8.2+ and Laravel 12–13. Laravel 9–11 are no longer in the support matrix.
+- Cache backend exception messages no longer include backend details that can contain cached token values.
+- OAuth renewal lock budget now includes retry delays. A second 401 conditionally evicts its rejected token without a third replay.
+
+### Migration from v3
+- Update custom `MoncashGateway` implementations to the v4 signatures and new methods, or use `MoncashApi::fake()` in tests.
+- On an existing app, inspect `MONCASH_SANDBOX` and the published `config/moncash.php`. A blank value from a v3.3.0 config is treated as ambiguous and blocked. Set it explicitly to `true` or `false`, publish the v4 config, clear the config cache, then run `php artisan moncash:health`.
+- New read APIs are `transferStatus($reference)`, `prefundedBalance()`, and `customerStatus($account)`.
+
 ## v3.3.1
 
 ### Fixed

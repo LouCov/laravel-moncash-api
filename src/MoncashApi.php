@@ -8,7 +8,11 @@ use LouCov\LaravelMonCashApi\Models\Receiver;
 use LouCov\LaravelMonCashApi\Responses\PaymentResponse;
 use LouCov\LaravelMonCashApi\Responses\TransactionResponse;
 use LouCov\LaravelMonCashApi\Responses\TransferResponse;
+use LouCov\LaravelMonCashApi\Responses\TransferStatusResponse;
+use LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse;
+use LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse;
 use LouCov\LaravelMonCashApi\Services\PaymentService;
+use LouCov\LaravelMonCashApi\Services\PrefundedService;
 use LouCov\LaravelMonCashApi\Services\TransactionService;
 use LouCov\LaravelMonCashApi\Services\TransferService;
 
@@ -28,6 +32,7 @@ final class MoncashApi implements MoncashGateway
         private readonly PaymentService $payments,
         private readonly TransferService $transfers,
         private readonly TransactionService $transactions,
+        private readonly PrefundedService $prefunded,
     ) {
     }
 
@@ -81,6 +86,21 @@ final class MoncashApi implements MoncashGateway
         ?string $reference = null,
     ): TransferResponse {
         return $this->transfers->send(Receiver::fromAmount($amount, $receiver, $desc, $reference));
+    }
+
+    public function transferStatus(string $reference): TransferStatusResponse
+    {
+        return $this->prefunded->transferStatus($reference);
+    }
+
+    public function prefundedBalance(): PrefundedBalanceResponse
+    {
+        return $this->prefunded->balance();
+    }
+
+    public function customerStatus(string $account): CustomerStatusResponse
+    {
+        return $this->prefunded->customerStatus($account);
     }
 
     /**

@@ -24,6 +24,8 @@ class PaymentService
 
     public function create(Order $order): PaymentResponse
     {
+        // Validate the redirect before opening a non-idempotent payment session.
+        $redirect = $this->client->config()->redirectPrefix();
         $timezone = $this->client->config()->gatewayTimezone();
         $paymentToken = null;
 
@@ -40,6 +42,12 @@ class PaymentService
                         'MonCash CreatePayment response did not contain a valid payment token string.',
                         context: ResponseContext::redact($payload),
                     );
+                }
+
+                foreach (['mode', 'path'] as $field) {
+                    if (isset($payload[$field]) && !is_string($payload[$field])) {
+                        throw new MoncashRequestException("Invalid CreatePayment `$field` field.");
+                    }
                 }
 
                 $created = $rawToken['created'] ?? null;
@@ -72,7 +80,7 @@ class PaymentService
         $paymentToken ??= PaymentToken::fromArray($rawToken, Carbon::now(), $timezone);
 
         return new PaymentResponse(
-            redirectUrl: $this->client->redirectUrl($tokenString),
+            redirectUrl: $redirect . rawurlencode($tokenString),
             paymentToken: $paymentToken,
             mode: (string) ($data['mode'] ?? ''),
             path: (string) ($data['path'] ?? ''),

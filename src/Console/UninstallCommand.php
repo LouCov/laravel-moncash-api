@@ -36,7 +36,13 @@ class UninstallCommand extends Command
         $sync   = new EnvFileSynchronizer($this->laravel->basePath());
         $report = $sync->unsync();
 
-        if ($report === []) {
+        $failed = false;
+        foreach ($sync->issues() as $file => $reason) {
+            $this->components->warn("Skipped $file ($reason).");
+            $failed = $failed || $reason !== 'missing';
+        }
+
+        if ($report === [] && $sync->issues() === []) {
             $this->components->warn('No MonCash variables found in .env files — already clean.');
         } else {
             foreach ($report as $file => $keys) {
@@ -52,6 +58,10 @@ class UninstallCommand extends Command
         // 3. Remove the Composer hook so composer.json is left clean.
         ComposerJsonEditor::removeUninstallHook($this->laravel->basePath());
         $this->components->info('Removed pre-package-uninstall hook from composer.json.');
+
+        if ($failed) {
+            return self::FAILURE;
+        }
 
         $this->newLine();
         $this->components->info('You can now safely run: composer remove loucov/laravel-moncash-api');

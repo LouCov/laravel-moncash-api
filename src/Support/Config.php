@@ -16,7 +16,7 @@ final class Config
      * Endpoints that can safely be retried: they do not create anything on
      * the gateway side.
      */
-    private const IDEMPOTENT_PATHS = ['oauth', 'retrieve_transaction', 'retrieve_order'];
+    private const IDEMPOTENT_PATHS = ['oauth', 'retrieve_transaction', 'retrieve_order', 'transfer_status', 'prefunded_balance', 'customer_status'];
 
     /**
      * @param array<string, mixed> $config
@@ -37,11 +37,22 @@ final class Config
         return $this->isSandbox() ? 'sandbox' : 'live';
     }
 
+    public function needsSandboxMigration(): bool
+    {
+        return !$this->isSandbox() && ($this->config['legacy_sandbox'] ?? false) === true;
+    }
+
     /**
      * Throw when sandbox mode is used in production while the guard is on.
      */
     public function assertEnvironmentIsAllowed(): void
     {
+        if ($this->needsSandboxMigration()) {
+            throw new MoncashException(
+                'Ambiguous live mode in legacy MonCash config. Review MONCASH_SANDBOX, migrate config/moncash.php and rebuild the configuration cache.'
+            );
+        }
+
         if (
             self::toBool($this->config['forbid_sandbox_in_production'] ?? false, false)
             && $this->appEnvironment === 'production'
@@ -78,6 +89,19 @@ final class Config
     public function redirectBaseUrl(): string
     {
         return rtrim($this->requireString('endpoints.' . $this->environmentName() . '.redirect'), '/');
+    }
+
+    public function redirectPrefix(): string
+    {
+        $base = $this->redirectBaseUrl();
+        $path = $this->path('redirect');
+
+        if (!str_starts_with($base, 'https://') || !str_starts_with($path, '/')
+            || filter_var($base . $path, FILTER_VALIDATE_URL) === false) {
+            throw new MoncashException('Invalid MonCash payment redirect configuration.');
+        }
+
+        return $base . $path;
     }
 
     public function path(string $name): string

@@ -4,6 +4,7 @@ namespace LouCov\LaravelMonCashApi;
 
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Contracts\Foundation\CachesConfiguration;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\ServiceProvider;
 use LouCov\LaravelMonCashApi\Console\HealthCommand;
@@ -12,6 +13,7 @@ use LouCov\LaravelMonCashApi\Console\UninstallCommand;
 use LouCov\LaravelMonCashApi\Contracts\MoncashGateway;
 use LouCov\LaravelMonCashApi\Http\MoncashClient;
 use LouCov\LaravelMonCashApi\Services\PaymentService;
+use LouCov\LaravelMonCashApi\Services\PrefundedService;
 use LouCov\LaravelMonCashApi\Services\TransactionService;
 use LouCov\LaravelMonCashApi\Services\TransferService;
 use LouCov\LaravelMonCashApi\Support\Config;
@@ -24,7 +26,7 @@ class MoncashServiceProvider extends ServiceProvider
 
     public function register(): void
     {
-        $this->mergeConfigFrom(self::CONFIG_PATH, 'moncash');
+        $this->registerConfiguration();
 
         $this->app->singleton(Config::class, function ($app) {
             $env = $app->bound('env') ? (string) $app['env'] : null;
@@ -59,10 +61,13 @@ class MoncashServiceProvider extends ServiceProvider
         $this->app->singleton(TransactionService::class, fn ($app) =>
             new TransactionService($app->make(MoncashClient::class)));
 
+        $this->app->singleton(PrefundedService::class, fn ($app) => new PrefundedService($app->make(MoncashClient::class)));
+
         $this->app->singleton(MoncashApi::class, fn ($app) => new MoncashApi(
             $app->make(PaymentService::class),
             $app->make(TransferService::class),
             $app->make(TransactionService::class),
+            $app->make(PrefundedService::class),
         ));
 
         // `'moncash'` is the facade accessor; binding MoncashGateway through
@@ -70,6 +75,34 @@ class MoncashServiceProvider extends ServiceProvider
         // constructor-injected MoncashGateway in a single call.
         $this->app->singleton('moncash', fn ($app) => $app->make(MoncashApi::class));
         $this->app->alias('moncash', MoncashGateway::class);
+    }
+
+    private function registerConfiguration(): void
+    {
+        $repository = $this->app->make('config');
+        $published = (array) $repository->get('moncash', []);
+
+        if ($this->app instanceof CachesConfiguration && $this->app->configurationIsCached()) {
+            // A pre-upgrade cache has already lost the original environment value.
+            if (!isset($published['config_version'])) {
+                $rawSandbox = getenv('MONCASH_SANDBOX');
+                $ambiguousSandbox = $rawSandbox === false || trim($rawSandbox) === '';
+                $repository->set('moncash.legacy_sandbox', $ambiguousSandbox && !$repository->get('moncash.sandbox', true));
+            }
+
+            return;
+        }
+
+        $defaults = require self::CONFIG_PATH;
+        $merged = array_replace_recursive($defaults, $published);
+
+        // A v3.3.0 config parsed a blank MONCASH_SANDBOX as false (live).
+        // Keep custom files intact. Reject ambiguous live mode before OAuth.
+        if (!isset($published['config_version']) && array_key_exists('sandbox', $published)) {
+            $merged['legacy_sandbox'] = $defaults['sandbox'];
+        }
+
+        $repository->set('moncash', $merged);
     }
 
     public function boot(): void
@@ -196,6 +229,7 @@ class MoncashServiceProvider extends ServiceProvider
             PaymentService::class,
             TransferService::class,
             TransactionService::class,
+            PrefundedService::class,
             MoncashApi::class,
             MoncashGateway::class,
             'moncash',

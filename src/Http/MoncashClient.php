@@ -79,6 +79,14 @@ class MoncashClient
                 $freshToken = $this->auth->refreshAccessTokenIfMatches($token);
                 $requestSent = true;
                 $response = $this->send($pathKey, $url, $payload, $freshToken);
+
+                if ($response->status() === 401) {
+                    try {
+                        $this->auth->forgetAccessTokenIfMatches($freshToken);
+                    } catch (MoncashException) {
+                        // Cache cleanup must not mask the final gateway rejection.
+                    }
+                }
             }
 
             if (!$response->successful()) {
@@ -138,11 +146,51 @@ class MoncashClient
     }
 
     /**
+     * GET JSON from an API path and return the decoded response body.
+     *
+     * @param (Closure(array<string, mixed>): void)|null $validator
+     * @return array<string, mixed>
+     */
+    public function get(string $pathKey, ?Closure $validator = null): array
+    {
+        $url = $this->config->apiBaseUrl() . $this->config->path($pathKey);
+        $this->config->assertEnvironmentIsAllowed();
+        $token = $this->auth->getAccessToken();
+        try {
+            $response = RequestBuilder::for($this->http, $this->config, $pathKey)
+                ->withToken($token)->get($url);
+        } catch (ConnectionException $e) {
+            throw new MoncashConnectionException(
+                "Unable to reach MonCash endpoint `$url`: " . ResponseContext::sanitizeText($e->getMessage()),
+                retryable: true,
+            );
+        }
+
+        if (!$response->successful()) {
+            throw new MoncashRequestException(
+                "MonCash request to `$pathKey` failed with HTTP status {$response->status()}.",
+                code: $response->status(),
+                context: ResponseContext::fromResponse($response),
+            );
+        }
+
+        $data = json_decode($response->body(), true);
+        if (!is_array($data)) {
+            throw new MoncashRequestException("MonCash request to `$pathKey` returned a non-JSON response.", code: $response->status());
+        }
+
+        $validator?->__invoke($data);
+        $this->dispatch(new MoncashRequestSucceeded($pathKey, $url, $response->status(), 0, $this->config->isSandbox()));
+
+        return $data;
+    }
+
+    /**
      * Build an absolute redirect URL for the hosted payment page.
      */
     public function redirectUrl(string $token): string
     {
-        return $this->config->redirectBaseUrl() . $this->config->path('redirect') . rawurlencode($token);
+        return $this->config->redirectPrefix() . rawurlencode($token);
     }
 
     public function config(): Config

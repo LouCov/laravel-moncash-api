@@ -120,9 +120,9 @@ php artisan moncash:uninstall
 
 ## Compatibility
 
-For v3 backward compatibility, `composer.json` allows `illuminate/*` `^9.0`
-through `^13.0`. Automated CI tests cover actively supported **Laravel 12 and
-13** on **PHP 8.2–8.5**.
+Version 4 supports PHP 8.2+ with Laravel 12 and 13. Laravel 9, 10, and 11 are
+outside the supported compatibility matrix. Custom implementations of
+`MoncashGateway` must implement the v4 interface methods.
 
 
 ## Usage
@@ -152,6 +152,18 @@ $response = MoncashApi::payment(1000, 'ORDER-123');
 
 return redirect()->away($response->redirectUrl);
 ```
+
+### Upgrading from v3
+
+Version 4 requires PHP 8.2 or newer and supports Laravel 12 and 13. Update
+custom `MoncashGateway` implementations to include `transferStatus`,
+`prefundedBalance`, and `customerStatus`.
+
+Review `MONCASH_SANDBOX` before deploying. If an old published config or cached
+config could have interpreted a blank value as live mode, requests are blocked
+until the setting is explicit. Set `MONCASH_SANDBOX=true` or `false`, publish
+the current config, clear the config cache with `php artisan config:clear`,
+then run `php artisan moncash:health`.
 
 ### 3. Container resolution
 
@@ -261,6 +273,25 @@ $transfer->isSuccessful();   // bool    — message is 'successful' and transact
 $transfer->toArray();        // array
 $transfer->raw;              // array   — raw API response
 ```
+
+#### Prefunded account operations
+
+```php
+$status = $moncash->transferStatus('PAYOUT-42');
+$status->status;              // string, for example "successful"
+$status->isSuccessful();      // bool
+
+$balance = $moncash->prefundedBalance();
+$balance->amount();           // ?float, MonCash may return fractional HTG
+
+$customer = $moncash->customerStatus('50937000000');
+$customer->isRegistered();    // bool
+$customer->isActive();        // bool
+$customer->isFullyVerified(); // bool
+```
+
+These methods use `/v1/PrefundedTransactionStatus`, `GET /v1/PrefundedBalance`,
+and `/v1/CustomerStatus` respectively.
 
 ---
 

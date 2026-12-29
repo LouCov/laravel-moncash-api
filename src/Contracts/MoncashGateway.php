@@ -5,6 +5,12 @@ namespace LouCov\LaravelMonCashApi\Contracts;
 use LouCov\LaravelMonCashApi\Responses\PaymentResponse;
 use LouCov\LaravelMonCashApi\Responses\TransactionResponse;
 use LouCov\LaravelMonCashApi\Responses\TransferResponse;
+use LouCov\LaravelMonCashApi\Responses\TransferStatusResponse;
+use LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse;
+use LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse;
+use LouCov\LaravelMonCashApi\Responses\TransferStatusResponse;
+use LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse;
+use LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse;
 
 /**
  * Contract of the MonCash gateway. Type-hint this interface in your code to
@@ -18,7 +24,7 @@ interface MoncashGateway
      * @throws \InvalidArgumentException
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
      */
-    public function payment(mixed $amount, string $orderId): PaymentResponse;
+    public function payment(int $amount, string $orderId): PaymentResponse;
 
     /**
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
@@ -30,16 +36,23 @@ interface MoncashGateway
      */
     public function paymentDetailsByOrderId(string $orderId): TransactionResponse;
 
+    public function transferStatus(string $reference): TransferStatusResponse;
+
+    public function prefundedBalance(): PrefundedBalanceResponse;
+
+    public function customerStatus(string $account): CustomerStatusResponse;
+
+    public function transferStatus(string $reference): TransferStatusResponse;
+
+    public function prefundedBalance(): PrefundedBalanceResponse;
+
+    public function customerStatus(string $account): CustomerStatusResponse;
+
     /**
      * Send money from the business wallet to a MonCash account.
      *
      * @throws \InvalidArgumentException
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
      */
-    public function transfer(
-        mixed $amount,
-        string $receiver,
-        string $desc = '',
-        ?string $reference = null,
-    ): TransferResponse;
+    public function transfer(int $amount, string $receiver, string $desc = ''): TransferResponse;
 }

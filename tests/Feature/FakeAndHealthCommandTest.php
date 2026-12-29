@@ -38,6 +38,9 @@ final class FakeAndHealthCommandTest extends TestCase
         self::assertSame('REF-FAKE-1', $transfer->reference());
         self::assertTrue($transfer->isSuccessful());
 
+        $fake->fakeTransferStatus('REF-FAKE-1', new \LouCov\LaravelMonCashApi\Responses\TransferStatusResponse('successful', []));
+        self::assertTrue($gateway->transferStatus('REF-FAKE-1')->isSuccessful());
+
         $fake->assertPaymentCreatedFor(3000, 'ORD-77');
         $fake->assertPaymentCount(1);
         $fake->assertOrderLookedUp('ORD-77');

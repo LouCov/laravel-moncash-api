@@ -25,18 +25,30 @@ class InstallCommand extends Command
     {
         $this->components->info('Installing the MonCash API package...');
 
-        $this->call('vendor:publish', array_filter([
+        $status = $this->call('vendor:publish', array_filter([
             '--provider' => MoncashServiceProvider::class,
             '--tag'      => 'moncash-config',
             '--force'    => $this->option('force') ? true : null,
         ], fn ($value) => $value !== null));
 
+        if ($status !== self::SUCCESS || !is_file(config_path('moncash.php'))) {
+            $this->components->error('Could not publish config/moncash.php.');
+
+            return self::FAILURE;
+        }
+
         $sync   = new EnvFileSynchronizer($this->laravel->basePath());
         $report = $sync->sync();
 
-        if ($report === []) {
+        $failed = false;
+        foreach ($sync->issues() as $file => $reason) {
+            $this->components->warn("Skipped $file ($reason).");
+            $failed = $failed || $reason !== 'missing';
+        }
+
+        if ($report === [] && $sync->issues() === []) {
             $this->components->info('No new MonCash environment variables to add — your .env files are up to date.');
-        } else {
+        } elseif ($report !== []) {
             foreach ($report as $file => $keys) {
                 $this->components->info(sprintf('Added %d variable(s) to %s: %s', count($keys), $file, implode(', ', $keys)));
             }
@@ -51,6 +63,6 @@ class InstallCommand extends Command
             }
         }
 
-        return self::SUCCESS;
+        return $failed ? self::FAILURE : self::SUCCESS;
     }
 }

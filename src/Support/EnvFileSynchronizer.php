@@ -51,6 +51,23 @@ final class EnvFileSynchronizer
     /** @var list<string> */
     private const TARGET_FILES = ['.env', '.env.example'];
 
+    /** @var array<string, string> */
+    private array $issues = [];
+
+    /** @return array<string, string> Missing or inaccessible files from the last run. */
+    public function issues(): array
+    {
+        return $this->issues;
+    }
+
+    /** @return list<string> */
+    private function skipped(string $path, string $reason): array
+    {
+        $this->issues[basename($path)] = $reason;
+
+        return [];
+    }
+
     public function __construct(private readonly string $basePath)
     {
     }
@@ -63,6 +80,7 @@ final class EnvFileSynchronizer
      */
     public function sync(): array
     {
+        $this->issues = [];
         $report = [];
 
         foreach (self::TARGET_FILES as $file) {
@@ -84,6 +102,7 @@ final class EnvFileSynchronizer
      */
     public function unsync(): array
     {
+        $this->issues = [];
         $report = [];
 
         foreach (self::TARGET_FILES as $file) {
@@ -120,20 +139,20 @@ final class EnvFileSynchronizer
     {
         $targetPath = $this->resolveTargetPath($path);
         if ($targetPath === null) {
-            return [];
+            return $this->skipped($path, file_exists($path) ? 'not readable or writable' : 'missing');
         }
 
         // Lock a dedicated lockfile outside the target inode so concurrent
         // runs stay serialized even after atomic rename() replaces the file.
         $lockHandle = $this->acquireLock($targetPath);
         if ($lockHandle === null) {
-            return [];
+            return $this->skipped($path, 'could not lock file');
         }
 
         try {
             $content = @file_get_contents($targetPath);
             if ($content === false) {
-                return [];
+                return $this->skipped($path, 'could not read file');
             }
 
             $keys    = array_merge(
@@ -143,7 +162,7 @@ final class EnvFileSynchronizer
             $removed = [];
 
             // Split preserving \r\n and \n equally.
-            $lines    = preg_split('/\r?\n/', $content) ?: [];
+            $lines    = preg_split('/(?<=\n)/', $content) ?: [];
             $filtered = [];
 
             foreach ($lines as $line) {
@@ -164,16 +183,15 @@ final class EnvFileSynchronizer
                 return [];
             }
 
-            // Trim trailing blank lines and ensure a single trailing newline.
-            $newContent = rtrim(implode(PHP_EOL, $filtered)) . PHP_EOL;
+            $newContent = implode('', $filtered);
 
             if (!$this->writeAtomically($targetPath, $newContent)) {
-                return [];
+                return $this->skipped($path, 'could not replace file');
             }
 
             return $removed;
         } catch (Throwable) {
-            return [];
+            return $this->skipped($path, 'file operation failed');
         } finally {
             $this->releaseLock($lockHandle);
         }
@@ -186,20 +204,20 @@ final class EnvFileSynchronizer
     {
         $targetPath = $this->resolveTargetPath($path);
         if ($targetPath === null) {
-            return [];
+            return $this->skipped($path, file_exists($path) ? 'not readable or writable' : 'missing');
         }
 
         // Lock a dedicated lockfile outside the target inode so concurrent
         // runs stay serialized even after atomic rename() replaces the file.
         $lockHandle = $this->acquireLock($targetPath);
         if ($lockHandle === null) {
-            return [];
+            return $this->skipped($path, 'could not lock file');
         }
 
         try {
             $content = @file_get_contents($targetPath);
             if ($content === false) {
-                return [];
+                return $this->skipped($path, 'could not read file');
             }
 
             $missing = $this->missingVariables($content);
@@ -210,14 +228,12 @@ final class EnvFileSynchronizer
             $newContent = $this->appendBlock($content, $missing);
 
             if (!$this->writeAtomically($targetPath, $newContent)) {
-                return [];
+                return $this->skipped($path, 'could not replace file');
             }
 
             return array_map(fn (array $v) => $v['key'], $missing);
         } catch (Throwable) {
-            // Never break `package:discover` on a file-write error — the
-            // user can always fall back to `php artisan moncash:install`.
-            return [];
+            return $this->skipped($path, 'file operation failed');
         } finally {
             $this->releaseLock($lockHandle);
         }
@@ -251,14 +267,10 @@ final class EnvFileSynchronizer
             $lines[] = $this->formatAssignment($variable['key'], $variable['default']);
         }
 
-        $block = implode(PHP_EOL, $lines);
+        $eol = str_contains($content, "\r\n") ? "\r\n" : "\n";
+        $separator = $content === '' || str_ends_with($content, "\n") ? '' : $eol;
 
-        // Ensure exactly one blank line between existing content and our
-        // appended block, and a trailing newline at EOF.
-        $trimmed = rtrim($content, "\r\n");
-        $prefix  = $trimmed === '' ? '' : $trimmed . PHP_EOL . PHP_EOL;
-
-        return $prefix . $block . PHP_EOL;
+        return $content . $separator . implode($eol, $lines) . $eol;
     }
 
     private function formatAssignment(string $key, string $value): string
@@ -346,7 +358,7 @@ final class EnvFileSynchronizer
             return false;
         }
 
-        if (@file_put_contents($temp, $content, LOCK_EX) === false) {
+        if (@file_put_contents($temp, $content, LOCK_EX) !== strlen($content)) {
             @unlink($temp);
             return false;
         }
@@ -354,8 +366,9 @@ final class EnvFileSynchronizer
         // Preserve the original file mode so we don't accidentally widen
         // permissions on .env (it's often 0600).
         $perms = @fileperms($path);
-        if ($perms !== false) {
-            @chmod($temp, $perms & 0777);
+        if ($perms === false || !@chmod($temp, $perms & 0777)) {
+            @unlink($temp);
+            return false;
         }
 
         if (!@rename($temp, $path)) {

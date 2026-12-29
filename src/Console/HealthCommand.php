@@ -42,6 +42,12 @@ class HealthCommand extends Command
                 $report['warnings'][] = 'Sandbox mode is enabled while APP_ENV=production.';
             }
 
+            if ($config->needsSandboxMigration()) {
+                $report['warnings'][] = 'Legacy MonCash configuration detected. Live requests are blocked.';
+            }
+
+            $config->assertEnvironmentIsAllowed();
+            $config->redirectPrefix();
             $auth->refreshAccessToken();
             $report['ok'] = true;
         } catch (MoncashException $e) {

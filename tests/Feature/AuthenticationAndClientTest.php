@@ -108,6 +108,29 @@ final class AuthenticationAndClientTest extends TestCase
         self::assertSame(['Bearer tok-1', 'Bearer tok-2'], $paymentTokensSeen);
     }
 
+    public function test_two_401_responses_clear_the_second_rejected_token(): void
+    {
+        $tokens = 0;
+        Http::fake([
+            '*/Api/oauth/token' => function () use (&$tokens) {
+                $tokens++;
+                return Http::response(['access_token' => 'rejected-' . $tokens, 'expires_in' => 59], 200);
+            },
+            '*/Api/v1/RetrieveOrderPayment' => Http::response(['message' => 'Unauthorized'], 401),
+        ]);
+
+        try {
+            MoncashApi::paymentDetailsByOrderId('ORD-401-TWICE');
+            self::fail('Expected the second 401 to be returned.');
+        } catch (MoncashRequestException $e) {
+            self::assertSame(401, $e->statusCode());
+        }
+
+        $config = $this->app->make(\LouCov\LaravelMonCashApi\Support\Config::class);
+        self::assertNull($this->app->make('cache')->store()->get($config->tokenCacheKey()));
+        self::assertSame(2, $tokens);
+    }
+
     public function test_retries_only_transient_errors_on_idempotent_endpoints(): void
     {
         $lookupCalls = 0;
@@ -673,5 +696,28 @@ final class AuthenticationAndClientTest extends TestCase
             MoncashAccessTokenIssued::class,
             fn (MoncashAccessTokenIssued $e): bool => $e->expiresIn === 59 && $e->cachedForSeconds === 0,
         );
+    }
+
+    public function test_prefunded_read_endpoints_use_documented_paths_and_validate_responses(): void
+    {
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'tok', 'expires_in' => 59], 200),
+            '*/Api/v1/PrefundedTransactionStatus' => Http::response(['transStatus' => 'successful'], 200),
+            '*/Api/v1/PrefundedBalance' => Http::response(['balance' => ['balance' => 1200.5, 'message' => 'successful']], 200),
+            '*/Api/v1/CustomerStatus' => Http::response(['customerStatus' => ['type' => 'fullykyc', 'status' => ['registered', 'active']]], 200),
+            '*/Api/v1/Transfert' => Http::response([], 500),
+        ]);
+
+        self::assertTrue(MoncashApi::transferStatus('REF-42')->isSuccessful());
+        self::assertSame(1200.5, MoncashApi::prefundedBalance()->amount());
+        $customer = MoncashApi::customerStatus('50937000000');
+        self::assertTrue($customer->isRegistered());
+        self::assertTrue($customer->isActive());
+        self::assertTrue($customer->isFullyVerified());
+
+        Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/v1/PrefundedTransactionStatus'));
+        Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/v1/PrefundedBalance') && $request->method() === 'GET');
+        Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/v1/CustomerStatus'));
+        Http::assertNotSent(fn (Request $request): bool => str_ends_with($request->url(), '/v1/Transfert'));
     }
 }

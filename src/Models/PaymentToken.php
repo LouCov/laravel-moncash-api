@@ -143,18 +143,16 @@ final class PaymentToken
         $tz = $timezone ?? $this->timezone;
 
         try {
-            $date = Carbon::createFromFormat(self::DATE_FORMAT, $value, $tz);
-            if ($date instanceof Carbon) {
-                return $date;
-            }
-        } catch (Throwable) {
-            // Fall back to a lenient parse below.
+            $date = Carbon::createFromFormat('!' . self::DATE_FORMAT, $value, $tz);
+        } catch (Throwable $e) {
+            throw new InvalidArgumentException("Invalid payment token `$field` date.", previous: $e);
         }
 
-        try {
-            return Carbon::parse($value, $tz);
-        } catch (Throwable $e) {
-            throw new InvalidArgumentException("Payment token `$field` date is invalid: $value", previous: $e);
+        // Reject normalization of impossible dates and noncanonical input.
+        if (!$date instanceof Carbon || $date->format(self::DATE_FORMAT) !== $value) {
+            throw new InvalidArgumentException("Invalid payment token `$field` date.");
         }
+
+        return $date;
     }
 }

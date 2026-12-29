@@ -1,0 +1,7 @@
+/vendor
+.claude/
+.gitignore
+.phpunit.result.cache
+.phpunit.cache/
+.phpstan.cache/
+.DS_Store

@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git mv:*)",
+      "Bash(php -l /Users/loucov/Other/WorkFlow/PHP/laravel-moncash-api/src/Support/EnvFileSynchronizer.php)",
+      "Bash(rm -rf /tmp/mct)",
+      "Bash(mkdir /tmp/mct)",
+      "Bash(printf 'APP_NAME=Laravel\\\\n')",
+      "Bash(php -r ':*)",
+      "Bash(composer update:*)"
+    ]
+  }
+}

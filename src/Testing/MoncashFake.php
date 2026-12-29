@@ -13,6 +13,9 @@ use LouCov\LaravelMonCashApi\Models\Receiver;
 use LouCov\LaravelMonCashApi\Responses\PaymentResponse;
 use LouCov\LaravelMonCashApi\Responses\TransactionResponse;
 use LouCov\LaravelMonCashApi\Responses\TransferResponse;
+use LouCov\LaravelMonCashApi\Responses\TransferStatusResponse;
+use LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse;
+use LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse;
 use LouCov\LaravelMonCashApi\Support\Guard;
 use PHPUnit\Framework\Assert;
 use Throwable;
@@ -42,6 +45,35 @@ final class MoncashFake implements MoncashGateway
 
     /** @var list<array{method: string, args: array<string, mixed>}> */
     private array $recorded = [];
+
+    /** @var array<string, TransferStatusResponse|Throwable> */
+    private array $transferStatuses = [];
+
+    private ?PrefundedBalanceResponse $balanceResponse = null;
+
+    /** @var array<string, CustomerStatusResponse> */
+    private array $customerStatuses = [];
+
+    public function fakeTransferStatus(string $reference, TransferStatusResponse $response): self
+    {
+        $this->transferStatuses[$reference] = $response;
+
+        return $this;
+    }
+
+    public function fakeBalance(PrefundedBalanceResponse $response): self
+    {
+        $this->balanceResponse = $response;
+
+        return $this;
+    }
+
+    public function fakeCustomerStatus(string $account, CustomerStatusResponse $response): self
+    {
+        $this->customerStatuses[$account] = $response;
+
+        return $this;
+    }
 
     // ---------------------------------------------------------------------
     // Stubbing
@@ -150,6 +182,24 @@ final class MoncashFake implements MoncashGateway
             [$dto->amount, $dto->receiver, $dto->desc, $dto->reference],
             fn () => self::transferResponse($dto->amount, $dto->receiver, reference: $dto->reference),
         );
+    }
+
+    public function transferStatus(string $reference): TransferStatusResponse
+    {
+        Guard::identifier($reference, 'Transfer reference');
+
+        return $this->transferStatuses[$reference] ?? new TransferStatusResponse('not found', ['transStatus' => 'not found']);
+    }
+
+    public function prefundedBalance(): PrefundedBalanceResponse
+    {
+        return $this->balanceResponse ?? new PrefundedBalanceResponse(['balance' => 0.0, 'message' => 'successful'], []);
+    }
+
+    public function customerStatus(string $account): CustomerStatusResponse
+    {
+        Guard::phoneNumber($account, 'Customer account');
+        return $this->customerStatuses[$account] ?? new CustomerStatusResponse(null, [], []);
     }
 
     // ---------------------------------------------------------------------

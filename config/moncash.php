@@ -13,6 +13,7 @@ $moncashBool = static function (mixed $value, bool $default): bool {
 };
 
 return [
+    'config_version' => 2,
 
     /*
     |--------------------------------------------------------------------------
@@ -163,6 +164,9 @@ return [
         'retrieve_transaction' => '/v1/RetrieveTransactionPayment',
         'retrieve_order'       => '/v1/RetrieveOrderPayment',
         'transfer'             => '/v1/Transfert',
+        'transfer_status'      => '/v1/PrefundedTransactionStatus',
+        'prefunded_balance'    => '/v1/PrefundedBalance',
+        'customer_status'      => '/v1/CustomerStatus',
         'redirect'             => '/Payment/Redirect?token=',
     ],
 ];

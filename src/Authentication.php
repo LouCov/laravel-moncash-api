@@ -86,10 +86,8 @@ class Authentication
                 : $this->issueWithoutCaching();
         } catch (MoncashException $e) {
             throw $e;
-        } catch (Throwable $e) {
-            throw new AuthenticationException(
-                'MonCash token cache lock error: ' . ResponseContext::sanitizeText($e->getMessage()),
-            );
+        } catch (Throwable) {
+            throw new AuthenticationException('MonCash token cache lock error.');
         }
     }
 
@@ -119,7 +117,7 @@ class Authentication
 
         $store = $this->cacheStore();
         if ($store === null) {
-            return $this->issueWithoutCaching();
+            return $this->issueWithoutCaching($rejectedToken);
         }
 
         $key = $this->config->tokenCacheKey();
@@ -133,14 +131,12 @@ class Authentication
             if ($cached === $rejectedToken) {
                 try {
                     $store->forget($key);
-                } catch (Throwable $e) {
-                    throw new AuthenticationException(
-                        'Unable to clear cached MonCash access token: ' . ResponseContext::sanitizeText($e->getMessage()),
-                    );
+                } catch (Throwable) {
+                    throw new AuthenticationException('Unable to clear cached MonCash access token.');
                 }
             }
 
-            return $this->issueAndCache($store, $key);
+            return $this->issueAndCache($store, $key, $rejectedToken);
         };
 
         $lockProvider = $store->getStore();
@@ -159,13 +155,11 @@ class Authentication
                 return $cached;
             }
 
-            return $this->issueWithoutCaching();
+            return $this->issueWithoutCaching($rejectedToken);
         } catch (MoncashException $e) {
             throw $e;
-        } catch (Throwable $e) {
-            throw new AuthenticationException(
-                'MonCash token cache lock error: ' . ResponseContext::sanitizeText($e->getMessage()),
-            );
+        } catch (Throwable) {
+            throw new AuthenticationException('MonCash token cache lock error.');
         }
     }
 
@@ -181,10 +175,8 @@ class Authentication
 
         try {
             $store->forget($this->config->tokenCacheKey());
-        } catch (Throwable $e) {
-            throw new AuthenticationException(
-                'Unable to clear cached MonCash access token: ' . ResponseContext::sanitizeText($e->getMessage()),
-            );
+        } catch (Throwable) {
+            throw new AuthenticationException('Unable to clear cached MonCash access token.');
         }
     }
 
@@ -205,10 +197,8 @@ class Authentication
             if ($this->readCachedToken($store, $key) === $rejectedToken) {
                 try {
                     $store->forget($key);
-                } catch (Throwable $e) {
-                    throw new AuthenticationException(
-                        'Unable to clear cached MonCash access token: ' . ResponseContext::sanitizeText($e->getMessage()),
-                    );
+                } catch (Throwable) {
+                    throw new AuthenticationException('Unable to clear cached MonCash access token.');
                 }
             }
         };
@@ -229,10 +219,8 @@ class Authentication
             // skip eviction so we cannot wipe a newly issued token outside the lock.
         } catch (MoncashException $e) {
             throw $e;
-        } catch (Throwable $e) {
-            throw new AuthenticationException(
-                'MonCash token cache lock error: ' . ResponseContext::sanitizeText($e->getMessage()),
-            );
+        } catch (Throwable) {
+            throw new AuthenticationException('MonCash token cache lock error.');
         }
     }
 
@@ -242,20 +230,26 @@ class Authentication
         $attemptBudget = ($this->config->httpConnectTimeout() + $this->config->httpTimeout())
             * ($this->config->httpRetries() + 1);
 
-        return max($waitSeconds, $attemptBudget + 2);
+        $backoff = (int) ceil($this->config->httpRetries() * $this->config->httpRetryWait() / 1000);
+
+        return max($waitSeconds, $attemptBudget + $backoff + 2);
     }
 
-    private function issueWithoutCaching(): string
+    private function issueWithoutCaching(#[\SensitiveParameter] ?string $rejectedToken = null): string
     {
-        [$token, $expiresIn] = $this->requestNewToken();
+        [$token, $expiresIn] = $this->requestNewToken($rejectedToken);
         $this->dispatch(new MoncashAccessTokenIssued($this->config->isSandbox(), $expiresIn, 0));
 
         return $token;
     }
 
-    private function issueAndCache(CacheRepository $store, string $key): string
+    private function issueAndCache(
+        CacheRepository $store,
+        string $key,
+        #[\SensitiveParameter] ?string $rejectedToken = null,
+    ): string
     {
-        [$token, $expiresIn] = $this->requestNewToken();
+        [$token, $expiresIn] = $this->requestNewToken($rejectedToken);
 
         $ttl = $expiresIn - $this->config->tokenCacheTtlBuffer();
         $cachedFor = 0;
@@ -272,7 +266,7 @@ class Authentication
     /**
      * @return array{0: string, 1: int} [token, expiresInSeconds]
      */
-    private function requestNewToken(): array
+    private function requestNewToken(#[\SensitiveParameter] ?string $rejectedToken): array
     {
         $endpoint = '';
         $startedAt = hrtime(true);
@@ -297,6 +291,13 @@ class Authentication
                     'MonCash authentication response did not contain an access_token.',
                     code: $response->status(),
                     context: ResponseContext::fromResponse($response),
+                );
+            }
+
+            if ($token === $rejectedToken) {
+                throw new AuthenticationException(
+                    'MonCash reissued the rejected access token.',
+                    code: 401,
                 );
             }
 
@@ -350,10 +351,8 @@ class Authentication
 
         try {
             return $this->cache->store($this->config->tokenCacheStore());
-        } catch (Throwable $e) {
-            throw new AuthenticationException(
-                'Unable to access MonCash token cache store: ' . ResponseContext::sanitizeText($e->getMessage()),
-            );
+        } catch (Throwable) {
+            throw new AuthenticationException('Unable to access MonCash token cache store.');
         }
     }
 
@@ -361,10 +360,8 @@ class Authentication
     {
         try {
             $cached = $store->get($key);
-        } catch (Throwable $e) {
-            throw new AuthenticationException(
-                'Unable to read cached MonCash access token: ' . ResponseContext::sanitizeText($e->getMessage()),
-            );
+        } catch (Throwable) {
+            throw new AuthenticationException('Unable to read cached MonCash access token.');
         }
 
         return is_string($cached) && $cached !== '' ? $cached : null;
@@ -378,10 +375,8 @@ class Authentication
     ): bool {
         try {
             return $store->put($key, $token, $ttl) === true;
-        } catch (Throwable $e) {
-            throw new AuthenticationException(
-                'Unable to store MonCash access token in cache: ' . ResponseContext::sanitizeText($e->getMessage()),
-            );
+        } catch (Throwable) {
+            throw new AuthenticationException('Unable to store MonCash access token in cache.');
         }
     }
 

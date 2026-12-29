@@ -54,6 +54,18 @@ final class ConfigAndGuardTest extends TestCase
         (new Config($raw, 'production'))->assertEnvironmentIsAllowed();
     }
 
+    public function test_ambiguous_legacy_live_config_is_blocked(): void
+    {
+        $config = new Config([
+            'sandbox' => false,
+            'legacy_sandbox' => true,
+        ]);
+
+        self::assertTrue($config->needsSandboxMigration());
+        $this->expectException(MoncashException::class);
+        $config->assertEnvironmentIsAllowed();
+    }
+
     public function test_token_cache_key_isolates_environment_and_hashes_client_id(): void
     {
         $base = require __DIR__ . '/../../config/moncash.php';
