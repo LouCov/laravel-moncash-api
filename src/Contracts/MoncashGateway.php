@@ -33,10 +33,21 @@ interface MoncashGateway
      */
     public function paymentDetailsByOrderId(string $orderId): TransactionResponse;
 
+    /**
+     * @throws \InvalidArgumentException
+     * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
+     */
     public function transferStatus(string $reference): TransferStatusResponse;
 
+    /**
+     * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
+     */
     public function prefundedBalance(): PrefundedBalanceResponse;
 
+    /**
+     * @throws \InvalidArgumentException
+     * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
+     */
     public function customerStatus(string $account): CustomerStatusResponse;
 
     /**

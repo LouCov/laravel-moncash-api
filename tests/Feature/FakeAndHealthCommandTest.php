@@ -8,8 +8,6 @@ use LouCov\LaravelMonCashApi\ComposerScripts;
 use LouCov\LaravelMonCashApi\Contracts\MoncashGateway;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException;
 use LouCov\LaravelMonCashApi\Facades\MoncashApi;
-use LouCov\LaravelMonCashApi\Responses\CustomerStatusResponse;
-use LouCov\LaravelMonCashApi\Responses\PrefundedBalanceResponse;
 use LouCov\LaravelMonCashApi\Responses\TransferStatusResponse;
 use LouCov\LaravelMonCashApi\Support\EnvFileSynchronizer;
 use LouCov\LaravelMonCashApi\Testing\MoncashFake;
@@ -34,14 +32,16 @@ final class FakeAndHealthCommandTest extends TestCase
         self::assertTrue($tx->matches('ORD-77', 3000, 'TX-77'));
 
         $fake->fakeTransactionById('TX-ALIAS', MoncashFake::transactionResponse('ORD-ALIAS', 1500, 'TX-ALIAS'));
-        self::assertTrue($fake->paymentDetailsByTransationId('TX-ALIAS')->matches('ORD-ALIAS', 1500, 'TX-ALIAS'));
+        // Intentionally exercise the deprecated back-compat alias without triggering IDE deprecation warnings.
+        $deprecatedAlias = 'paymentDetailsByTransationId';
+        self::assertTrue($fake->{$deprecatedAlias}('TX-ALIAS')->matches('ORD-ALIAS', 1500, 'TX-ALIAS'));
 
         $transfer = $gateway->transfer(500, '50937112233', 'Test', 'REF-FAKE-1');
         self::assertSame(500, $transfer->amount());
         self::assertSame('REF-FAKE-1', $transfer->reference());
         self::assertTrue($transfer->isSuccessful());
 
-        $fake->fakeTransferStatus('REF-FAKE-1', new \LouCov\LaravelMonCashApi\Responses\TransferStatusResponse('successful', []));
+        $fake->fakeTransferStatus('REF-FAKE-1', new TransferStatusResponse('successful', []));
         self::assertTrue($gateway->transferStatus('REF-FAKE-1')->isSuccessful());
 
         $fake->assertPaymentCreatedFor(3000, 'ORD-77');
@@ -69,16 +69,28 @@ final class FakeAndHealthCommandTest extends TestCase
     {
         $fake = MoncashApi::fake();
         $fake->fakeTransferStatus('REF-1', fn (string $ref) => new TransferStatusResponse('successful', ['reference' => $ref]));
-        $fake->fakeBalance(fn () => new PrefundedBalanceResponse(['balance' => 501.5], []));
-        $fake->fakeCustomerStatus('50937000000', fn (string $account) => new CustomerStatusResponse('fullkyc', ['active'], ['account' => $account]));
+        $fake->fakeTransferStatus('REF-FACTORY', MoncashFake::transferStatusResponse());
+        $fake->fakeBalance(MoncashFake::prefundedBalanceResponse(501.5));
+        $fake->fakeCustomerStatus('50937000000', MoncashFake::customerStatusResponse());
 
         self::assertSame('REF-1', MoncashApi::transferStatus('REF-1')->raw['reference']);
+        self::assertTrue(MoncashApi::transferStatus('REF-FACTORY')->isSuccessful());
         self::assertSame(501.5, MoncashApi::prefundedBalance()->amount());
-        self::assertSame('50937000000', MoncashApi::customerStatus('50937000000')->raw['account']);
+
+        // Stubbed as `50937000000`, queried with local 8-digit and formatted E.164 variants:
+        $customerLocal = MoncashApi::customerStatus('37000000');
+        self::assertTrue($customerLocal->isRegistered());
+        self::assertTrue($customerLocal->isActive());
+        self::assertTrue($customerLocal->isFullyVerified());
+        self::assertTrue(MoncashApi::customerStatus('+509 3700-0000')->isFullyVerified());
+
         $fake->assertTransferStatusChecked('REF-1');
+        $fake->assertTransferStatusChecked('REF-FACTORY');
         $fake->assertPrefundedBalanceChecked();
         $fake->assertCustomerStatusChecked('50937000000');
-        self::assertCount(3, $fake->recorded());
+        $fake->assertCustomerStatusChecked('37000000');
+        $fake->assertCustomerStatusChecked('+509-3700-0000');
+        self::assertCount(5, $fake->recorded());
     }
 
     public function test_fake_records_failed_calls_and_validates_references_like_the_gateway(): void
@@ -144,6 +156,15 @@ final class FakeAndHealthCommandTest extends TestCase
         self::assertFalse($unauth['ok']);
         self::assertSame(401, $unauth['http_status']);
         self::assertFalse($unauth['retryable']);
+
+        // Misconfigured gateway_timezone -> fails before hitting OAuth:
+        config()->set('moncash.gateway_timezone', 'Invalid/Timezone');
+        \Illuminate\Support\Facades\Artisan::call('moncash:health', ['--json' => true]);
+        $badTz = json_decode(\Illuminate\Support\Facades\Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+
+        self::assertFalse($badTz['ok']);
+        self::assertFalse($badTz['retryable']);
+        self::assertStringContainsString('gateway_timezone', (string) $badTz['error']);
     }
 
     public function test_env_synchronizer_cleans_up_both_default_and_optional_variables(): void
@@ -384,7 +405,7 @@ final class FakeAndHealthCommandTest extends TestCase
     {
         $fake = MoncashApi::fake()
             ->fakeTransfer(new \LouCov\LaravelMonCashApi\Exceptions\MoncashConnectionException('Simulated timeout'))
-            ->fakePayment(new \LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException('Gateway Timeout', code: 504));
+            ->fakePayment(new MoncashRequestException('Gateway Timeout', code: 504));
 
         $firstCaught = null;
         try {
@@ -409,7 +430,7 @@ final class FakeAndHealthCommandTest extends TestCase
         try {
             $fake->payment(1000, 'ORD-FAKE-504');
             self::fail('Expected MoncashRequestException from fakePayment.');
-        } catch (\LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException $e) {
+        } catch (MoncashRequestException $e) {
             self::assertFalse($e->isRetryable());
         }
 

@@ -2,13 +2,14 @@
 
 namespace LouCov\LaravelMonCashApi\Support;
 
+use Closure;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashException;
 
 /**
  * Typed access to the package configuration.
  *
- * Wraps the `config/moncash.php` array so callers don't have to deal with
- * bare array keys or repeatedly call `config()`.
+ * Wraps the `config/moncash.php` array (or a live container resolver) so
+ * callers don't have to deal with bare array keys or stale snapshots.
  */
 final class Config
 {
@@ -18,18 +19,42 @@ final class Config
      */
     private const IDEMPOTENT_PATHS = ['oauth', 'retrieve_transaction', 'retrieve_order', 'transfer_status', 'prefunded_balance', 'customer_status'];
 
+    /** @var array<string, mixed>|Closure(): array<string, mixed> */
+    private readonly array|Closure $config;
+
+    /** @var string|Closure(): (?string)|null */
+    private readonly string|Closure|null $appEnvironment;
+
     /**
-     * @param array<string, mixed> $config
+     * @param array<string, mixed>|Closure(): array<string, mixed> $config
+     * @param string|Closure(): (?string)|null                     $appEnvironment
      */
     public function __construct(
-        private readonly array $config,
-        private readonly ?string $appEnvironment = null,
+        array|Closure $config,
+        string|Closure|null $appEnvironment = null,
     ) {
+        $this->config = $config;
+        $this->appEnvironment = $appEnvironment;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function raw(): array
+    {
+        return is_array($this->config) ? $this->config : ($this->config)();
+    }
+
+    private function environment(): ?string
+    {
+        return $this->appEnvironment instanceof Closure
+            ? ($this->appEnvironment)()
+            : $this->appEnvironment;
     }
 
     public function isSandbox(): bool
     {
-        return self::toBool($this->config['sandbox'] ?? true, true);
+        return self::toBool($this->raw()['sandbox'] ?? true, true);
     }
 
     public function environmentName(): string
@@ -39,7 +64,7 @@ final class Config
 
     public function needsSandboxMigration(): bool
     {
-        return !$this->isSandbox() && ($this->config['legacy_sandbox'] ?? false) === true;
+        return !$this->isSandbox() && ($this->raw()['legacy_sandbox'] ?? false) === true;
     }
 
     /**
@@ -54,8 +79,8 @@ final class Config
         }
 
         if (
-            self::toBool($this->config['forbid_sandbox_in_production'] ?? false, false)
-            && $this->appEnvironment === 'production'
+            self::toBool($this->raw()['forbid_sandbox_in_production'] ?? false, false)
+            && $this->environment() === 'production'
             && $this->isSandbox()
         ) {
             throw new MoncashException(
@@ -76,7 +101,7 @@ final class Config
 
     public function businessKey(): ?string
     {
-        $value = data_get($this->config, 'credentials.business_key');
+        $value = data_get($this->raw(), 'credentials.business_key');
 
         return is_string($value) && $value !== '' ? $value : null;
     }
@@ -141,12 +166,12 @@ final class Config
 
     public function httpConnectTimeout(): int
     {
-        return max(1, (int) data_get($this->config, 'http.connect_timeout', 5));
+        return max(1, (int) data_get($this->raw(), 'http.connect_timeout', 5));
     }
 
     public function httpTimeout(): int
     {
-        return max(1, (int) data_get($this->config, 'http.timeout', 15));
+        return max(1, (int) data_get($this->raw(), 'http.timeout', 15));
     }
 
     /**
@@ -154,34 +179,34 @@ final class Config
      */
     public function httpRetries(): int
     {
-        return max(0, (int) data_get($this->config, 'http.retries', 2));
+        return max(0, (int) data_get($this->raw(), 'http.retries', 2));
     }
 
     public function httpRetryWait(): int
     {
-        return max(0, (int) data_get($this->config, 'http.retry_wait', 200));
+        return max(0, (int) data_get($this->raw(), 'http.retry_wait', 200));
     }
 
     public function tokenCacheEnabled(): bool
     {
-        return self::toBool(data_get($this->config, 'token_cache.enabled', true), true);
+        return self::toBool(data_get($this->raw(), 'token_cache.enabled', true), true);
     }
 
     public function tokenCacheStore(): ?string
     {
-        $store = data_get($this->config, 'token_cache.store');
+        $store = data_get($this->raw(), 'token_cache.store');
 
         return is_string($store) && $store !== '' ? $store : null;
     }
 
     public function tokenCacheTtlBuffer(): int
     {
-        return max(0, (int) data_get($this->config, 'token_cache.ttl_buffer', 10));
+        return max(0, (int) data_get($this->raw(), 'token_cache.ttl_buffer', 10));
     }
 
     public function tokenCacheLockSeconds(): int
     {
-        return max(1, (int) data_get($this->config, 'token_cache.lock_seconds', 10));
+        return max(1, (int) data_get($this->raw(), 'token_cache.lock_seconds', 10));
     }
 
     /**
@@ -191,26 +216,34 @@ final class Config
      */
     public function tokenCacheKey(): string
     {
-        $prefix = (string) data_get($this->config, 'token_cache.prefix', 'moncash:oauth_token');
+        $prefix = (string) data_get($this->raw(), 'token_cache.prefix', 'moncash:oauth_token');
 
         return $prefix . ':' . hash('sha256', $this->environmentName() . '|' . $this->apiBaseUrl() . '|' . $this->clientId());
     }
 
     public function gatewayTimezone(): ?string
     {
-        $tz = $this->config['gateway_timezone'] ?? null;
+        $tz = $this->raw()['gateway_timezone'] ?? null;
 
-        return is_string($tz) && $tz !== '' ? $tz : null;
+        if ($tz === null || (is_string($tz) && trim($tz) === '')) {
+            return null;
+        }
+
+        if (!is_string($tz) || @timezone_open(trim($tz)) === false) {
+            throw new MoncashException('Invalid MonCash `gateway_timezone` configuration (check MONCASH_GATEWAY_TIMEZONE).');
+        }
+
+        return trim($tz);
     }
 
     public function eventsEnabled(): bool
     {
-        return self::toBool($this->config['events'] ?? true, true);
+        return self::toBool($this->raw()['events'] ?? true, true);
     }
 
     private function requireString(string $key, ?string $envHint = null): string
     {
-        $value = data_get($this->config, $key);
+        $value = data_get($this->raw(), $key);
 
         if (!is_string($value) || trim($value) === '') {
             $hint = $envHint ? " (check the $envHint environment variable)" : '';

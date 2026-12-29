@@ -5,8 +5,8 @@
 ### Added
 - Transfer status lookup, prefunded balance lookup, and MonCash customer status lookup (including Digicel's documented `fullykc` KYC type variant).
 - Legacy v3 config detection that blocks ambiguous live mode (including pre-upgrade config caches without explicit system confirmation) until operators review their sandbox setting.
-- Strict MonCash payment-token date parsing, HTTPS enforcement for gateway base URLs, and improved `.env` installer failure reporting.
-- Prefunded call recording, closure/exception scripting, and `404` unknown-transfer handling in `MoncashFake`.
+- Strict MonCash payment-token date parsing, `gateway_timezone` validation, HTTPS enforcement for gateway base URLs, live container configuration resolution, and improved `.env` installer failure reporting.
+- Prefunded call recording, response factories (`transferStatusResponse()`, `prefundedBalanceResponse()`, `customerStatusResponse()`), normalized phone matching, closure/exception scripting, and `404` unknown-transfer handling in `MoncashFake`.
 
 ### Changed
 - `MoncashGateway` now uses `mixed` amounts and includes prefunded endpoints. Custom implementations must adopt the v4 contract.

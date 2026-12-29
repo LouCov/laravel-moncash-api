@@ -73,7 +73,8 @@ final class MoncashFake implements MoncashGateway
 
     public function fakeCustomerStatus(string $account, CustomerStatusResponse|Throwable|Closure $response): self
     {
-        $this->customerStatuses[$account] = $response;
+        Guard::phoneNumber($account, 'Customer account');
+        $this->customerStatuses[Guard::normalizePhone($account)] = $response;
 
         return $this;
     }
@@ -214,7 +215,7 @@ final class MoncashFake implements MoncashGateway
         return $this->resolve(
             $this->balanceResponse,
             [],
-            fn () => new PrefundedBalanceResponse(['balance' => 0.0, 'message' => 'successful'], []),
+            fn () => self::prefundedBalanceResponse(),
         );
     }
 
@@ -224,7 +225,7 @@ final class MoncashFake implements MoncashGateway
         $this->record('customerStatus', ['account' => $account]);
 
         return $this->resolve(
-            $this->customerStatuses[$account] ?? null,
+            $this->customerStatuses[Guard::normalizePhone($account)] ?? null,
             [$account],
             fn () => new CustomerStatusResponse(null, [], []),
         );
@@ -306,6 +307,63 @@ final class MoncashFake implements MoncashGateway
             transfer: $transfer,
             raw: ['path' => '/Api/v1/Transfert', 'transfer' => $transfer, 'timestamp' => Carbon::now()->getTimestampMs(), 'status' => 200],
             sentReference: $reference,
+        );
+    }
+
+    public static function transferStatusResponse(string $status = 'successful'): TransferStatusResponse
+    {
+        return new TransferStatusResponse(
+            status: $status,
+            raw: [
+                'path'        => '/Api/v1/PrefundedTransactionStatus',
+                'transStatus' => $status,
+                'timestamp'   => Carbon::now()->getTimestampMs(),
+                'status'      => 200,
+            ],
+        );
+    }
+
+    public static function prefundedBalanceResponse(
+        float|int $balance = 0.0,
+        string $message = 'successful',
+    ): PrefundedBalanceResponse {
+        $payload = [
+            'balance' => (float) $balance,
+            'message' => $message,
+        ];
+
+        return new PrefundedBalanceResponse(
+            balance: $payload,
+            raw: [
+                'path'      => '/Api/v1/PrefundedBalance',
+                'balance'   => $payload,
+                'timestamp' => Carbon::now()->getTimestampMs(),
+                'status'    => 200,
+            ],
+        );
+    }
+
+    /**
+     * @param list<string> $statuses
+     */
+    public static function customerStatusResponse(
+        ?string $type = 'fullykyc',
+        array $statuses = ['registered', 'active'],
+    ): CustomerStatusResponse {
+        $details = [
+            'type'   => $type,
+            'status' => $statuses,
+        ];
+
+        return new CustomerStatusResponse(
+            type: $type,
+            statuses: $statuses,
+            raw: [
+                'path'           => '/Api/v1/CustomerStatus',
+                'customerStatus' => $details,
+                'timestamp'      => Carbon::now()->getTimestampMs(),
+                'status'         => 200,
+            ],
         );
     }
 
@@ -394,8 +452,15 @@ final class MoncashFake implements MoncashGateway
 
     public function assertCustomerStatusChecked(?string $account = null): void
     {
+        $normalizedExpected = $account === null ? null : Guard::normalizePhone($account);
+
         Assert::assertNotEmpty(
-            $this->matching('customerStatus', $account === null ? null : fn (string $number): bool => $number === $account),
+            $this->matching(
+                'customerStatus',
+                $account === null
+                    ? null
+                    : fn (string $number): bool => $number === $account || Guard::normalizePhone($number) === $normalizedExpected,
+            ),
             'The expected MonCash customer status check was not performed.',
         );
     }

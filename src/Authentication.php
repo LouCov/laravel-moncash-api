@@ -440,6 +440,10 @@ class Authentication
             return 'mc1:s:' . base64_encode($nonce . $cipher);
         }
 
+        if (!function_exists('openssl_encrypt')) {
+            throw new AuthenticationException('Unable to encrypt MonCash access token for cache.');
+        }
+
         $iv = random_bytes(12);
         $tag = '';
         $cipher = openssl_encrypt($token, 'aes-256-gcm', $derivedKey, OPENSSL_RAW_DATA, $iv, $tag, $key, 16);
@@ -468,7 +472,7 @@ class Authentication
             return is_string($plain) && $plain !== '' ? $plain : null;
         }
 
-        if (str_starts_with($payload, 'mc1:g:')) {
+        if (str_starts_with($payload, 'mc1:g:') && function_exists('openssl_decrypt')) {
             $raw = base64_decode(substr($payload, 6), true);
             if (!is_string($raw) || strlen($raw) <= 28) {
                 return null;

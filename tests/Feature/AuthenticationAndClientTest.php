@@ -510,7 +510,7 @@ final class AuthenticationAndClientTest extends TestCase
         try {
             MoncashApi::transfer(500, '50937000000', 'Payout', 'REF-CFG-ERR');
             self::fail('Expected MoncashException for missing endpoint.');
-        } catch (\LouCov\LaravelMonCashApi\Exceptions\MoncashException $e) {
+        } catch (MoncashException $e) {
             self::assertSame('REF-CFG-ERR', $e->transferReference());
             self::assertFalse($e->isRetryable());
         }
@@ -1128,19 +1128,24 @@ final class AuthenticationAndClientTest extends TestCase
             self::assertSame(200, $e->statusCode());
         }
 
-        // Invalid `paths.redirect` missing `?token=` must fail before opening a payment session.
+        // Invalid `paths.redirect` or `gateway_timezone` updated at runtime on already-resolved
+        // singletons must fail immediately before opening a payment session.
         config()->set('moncash.paths.redirect', '/Payment/Redirect');
-        $this->app->forgetInstance(\LouCov\LaravelMonCashApi\Support\Config::class);
-        $this->app->forgetInstance(\LouCov\LaravelMonCashApi\Http\MoncashClient::class);
-        $this->app->forgetInstance(\LouCov\LaravelMonCashApi\Services\PaymentService::class);
-        $this->app->forgetInstance(\LouCov\LaravelMonCashApi\MoncashApi::class);
-        $this->app->forgetInstance('moncash');
-        MoncashApi::clearResolvedInstances();
 
         try {
             MoncashApi::payment(500, 'ORD-BAD-REDIRECT');
             self::fail('Expected invalid redirect path to fail before CreatePayment.');
-        } catch (\LouCov\LaravelMonCashApi\Exceptions\MoncashException) {
+        } catch (MoncashException) {
+            Http::assertNotSent(static fn (Request $r): bool => str_ends_with($r->url(), '/v1/CreatePayment'));
+        }
+
+        config()->set('moncash.paths.redirect', '/Payment/Redirect?token=');
+        config()->set('moncash.gateway_timezone', 'Invalid/Zone');
+
+        try {
+            MoncashApi::payment(500, 'ORD-BAD-TIMEZONE');
+            self::fail('Expected invalid gateway_timezone to fail before CreatePayment.');
+        } catch (MoncashException) {
             Http::assertNotSent(static fn (Request $r): bool => str_ends_with($r->url(), '/v1/CreatePayment'));
         }
     }

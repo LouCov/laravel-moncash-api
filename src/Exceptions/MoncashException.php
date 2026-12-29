@@ -44,8 +44,8 @@ class MoncashException extends RuntimeException
     }
 
     /**
-     * Merge additional diagnostic metadata (e.g. `transfer_reference`) into
-     * the exception context without overwriting existing keys.
+     * Merge authoritative diagnostic metadata (e.g. `transfer_reference`) into
+     * the exception context, taking precedence over raw response keys.
      *
      * @param  array<string, mixed> $extra
      * @return $this

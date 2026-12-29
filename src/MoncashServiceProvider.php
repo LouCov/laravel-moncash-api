@@ -29,9 +29,10 @@ class MoncashServiceProvider extends ServiceProvider
         $this->registerConfiguration();
 
         $this->app->singleton(Config::class, function ($app) {
-            $env = $app->bound('env') ? (string) $app['env'] : null;
-
-            return new Config((array) $app['config']->get('moncash', []), $env);
+            return new Config(
+                fn (): array => (array) $app['config']->get('moncash', []),
+                fn (): ?string => $app->bound('env') ? (string) $app['env'] : null,
+            );
         });
 
         $this->app->singleton(Authentication::class, function ($app) {

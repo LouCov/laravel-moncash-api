@@ -270,4 +270,48 @@ final class ConfigAndGuardTest extends TestCase
             }
         }
     }
+
+    public function test_gateway_timezone_validation_and_live_closure_resolution(): void
+    {
+        $base = require __DIR__ . '/../../config/moncash.php';
+
+        self::assertNull((new Config(array_replace($base, ['gateway_timezone' => null])))->gatewayTimezone());
+        self::assertNull((new Config(array_replace($base, ['gateway_timezone' => '   '])))->gatewayTimezone());
+        self::assertSame(
+            'America/Port-au-Prince',
+            (new Config(array_replace($base, ['gateway_timezone' => ' America/Port-au-Prince '])))->gatewayTimezone(),
+        );
+
+        foreach (['Invalid/Timezone', ['UTC']] as $badTimezone) {
+            try {
+                (new Config(array_replace($base, ['gateway_timezone' => $badTimezone])))->gatewayTimezone();
+                self::fail('Expected invalid gateway_timezone to throw MoncashException.');
+            } catch (MoncashException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        $dynamic = $base;
+        $env = 'local';
+        $liveConfig = new Config(
+            static function () use (&$dynamic): array {
+                return $dynamic;
+            },
+            static function () use (&$env): string {
+                return $env;
+            },
+        );
+
+        self::assertTrue($liveConfig->isSandbox());
+        $dynamic['sandbox'] = false;
+        self::assertFalse($liveConfig->isSandbox());
+
+        $dynamic['sandbox'] = true;
+        $dynamic['forbid_sandbox_in_production'] = true;
+        $liveConfig->assertEnvironmentIsAllowed();
+
+        $env = 'production';
+        $this->expectException(MoncashException::class);
+        $liveConfig->assertEnvironmentIsAllowed();
+    }
 }

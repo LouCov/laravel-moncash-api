@@ -283,7 +283,7 @@ final class PaymentTokenAndResponsesTest extends TestCase
             self::assertStringNotContainsString('eyJzdWIiOiIxMjM0NTY3ODkw', $excerpt);
         }
 
-        $paddedToken = \LouCov\LaravelMonCashApi\Models\PaymentToken::fromArray([
+        $paddedToken = PaymentToken::fromArray([
             'token'   => '  tok-padded-123  ',
             'created' => '2026-12-29 12:00:00:000',
             'expired' => '2026-12-29 12:10:00:000',

@@ -88,16 +88,33 @@ final class MoncashApi implements MoncashGateway
         return $this->transfers->send(Receiver::fromAmount($amount, $receiver, $desc, $reference));
     }
 
+    /**
+     * Check the execution status of a prefunded transfer by reference.
+     *
+     * @throws \InvalidArgumentException
+     * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
+     */
     public function transferStatus(string $reference): TransferStatusResponse
     {
         return $this->prefunded->transferStatus($reference);
     }
 
+    /**
+     * Retrieve the current prefunded business wallet balance.
+     *
+     * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
+     */
     public function prefundedBalance(): PrefundedBalanceResponse
     {
         return $this->prefunded->balance();
     }
 
+    /**
+     * Retrieve the registration, activity, and KYC status of a customer account.
+     *
+     * @throws \InvalidArgumentException
+     * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
+     */
     public function customerStatus(string $account): CustomerStatusResponse
     {
         return $this->prefunded->customerStatus($account);

@@ -1,5 +1,5 @@
 <p align="center">
-    <img src="https://raw.githubusercontent.com/LouCov/laravel-moncash-api/dev/.github/assets/logo.png" alt="loucov"/>
+    <img src="https://raw.githubusercontent.com/LouCov/laravel-moncash-api/main/.github/assets/logo.png" alt="loucov"/>
 </p>
 
 
@@ -393,10 +393,13 @@ $fake->assertOrderLookedUp('ORDER-123');
 
 For prefunded operations, `fakeTransferStatus($reference, $response)`,
 `fakeBalance($response)` and `fakeCustomerStatus($account, $response)` accept a
-response object, an exception or a closure. An unstubbed transfer reference
-raises a 404 exception. Check recorded calls with
-`assertTransferStatusChecked($reference)`, `assertPrefundedBalanceChecked()` and
-`assertCustomerStatusChecked($account)`.
+response object (see `MoncashFake::transferStatusResponse()`,
+`MoncashFake::prefundedBalanceResponse()` and
+`MoncashFake::customerStatusResponse()`), an exception or a closure. Customer
+phone numbers are matched in normalized form (`37000000`, `50937000000`,
+`+509 3700-0000`). An unstubbed transfer reference raises a 404 exception.
+Check recorded calls with `assertTransferStatusChecked($reference)`,
+`assertPrefundedBalanceChecked()` and `assertCustomerStatusChecked($account)`.
 
 
 ## Running Package Checks & Tests

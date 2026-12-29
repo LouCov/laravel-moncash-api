@@ -48,6 +48,7 @@ class HealthCommand extends Command
 
             $config->assertEnvironmentIsAllowed();
             $config->redirectPrefix();
+            $config->gatewayTimezone();
             $auth->probeAccessToken();
             $report['ok'] = true;
         } catch (MoncashException $e) {
