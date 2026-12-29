@@ -3,23 +3,24 @@
 namespace LouCov\LaravelMonCashApi;
 
 use LouCov\LaravelMonCashApi\Support\ComposerJsonEditor;
-use LouCov\LaravelMonCashApi\Support\EnvFileSynchronizer;
 use Throwable;
 
 /**
- * Static handlers invoked by Composer script events.
+ * Static handler retained for host applications that still have the legacy
+ * `pre-package-uninstall` Composer script registered in composer.json.
  *
- * prePackageUninstall is registered in the host application's composer.json
- * by MoncashServiceProvider during package discovery. It runs before Composer
- * removes the vendor files, so our classes are still autoloadable.
+ * Uninstalling the package via Composer never deletes `config/moncash.php`
+ * or `.env` entries automatically; run `php artisan moncash:uninstall`
+ * explicitly if you want to remove them.
  */
 final class ComposerScripts
 {
     private const PACKAGE_NAME = 'loucov/laravel-moncash-api';
 
     /**
-     * Composer fires this before removing any package.
-     * We guard against other packages and run cleanup only for ours.
+     * Composer fires this before removing any package when the legacy hook
+     * is present in composer.json. Only the hook entry itself is removed;
+     * host configuration and environment variables are preserved.
      */
     public static function prePackageUninstall(mixed $event): void
     {
@@ -38,55 +39,8 @@ final class ComposerScripts
             return;
         }
 
-        self::cleanup($root);
-    }
-
-    // -------------------------------------------------------------------------
-
-    /**
-     * Remove everything the package added to the host application.
-     * Centralised so both the Composer hook and the artisan command share
-     * the same logic.
-     */
-    public static function cleanup(string $root): void
-    {
-        self::removeConfig($root);
-        self::removeEnvVariables($root);
         self::removeComposerHook($root);
-    }
-
-    private static function removeConfig(string $root): void
-    {
-        $path = $root . DIRECTORY_SEPARATOR . 'config' . DIRECTORY_SEPARATOR . 'moncash.php';
-
-        if (!is_file($path)) {
-            return;
-        }
-
-        try {
-            if (@unlink($path)) {
-                self::stderr('[moncash] Removed config/moncash.php');
-            }
-        } catch (Throwable) {
-        }
-    }
-
-    private static function removeEnvVariables(string $root): void
-    {
-        try {
-            $sync   = new EnvFileSynchronizer($root);
-            $report = $sync->unsync();
-
-            foreach ($report as $file => $keys) {
-                self::stderr(sprintf(
-                    '[moncash] Removed %d variable(s) from %s: %s',
-                    count($keys),
-                    $file,
-                    implode(', ', $keys),
-                ));
-            }
-        } catch (Throwable) {
-        }
+        self::stderr('[moncash] Preserved config/moncash.php and .env variables. Run `php artisan moncash:uninstall` beforehand if you want to remove them.');
     }
 
     private static function removeComposerHook(string $root): void
@@ -106,7 +60,6 @@ final class ComposerScripts
      */
     private static function projectRoot(mixed $event = null): ?string
     {
-        // Primary: ask Composer where its vendor directory lives.
         if ($event !== null) {
             try {
                 $vendorDir = $event->getComposer()->getConfig()->get('vendor-dir');
@@ -118,8 +71,6 @@ final class ComposerScripts
             }
         }
 
-        // Fallback: ascend from this file (vendor/loucov/laravel-moncash-api/src)
-        // up to the project root, identified by the presence of `artisan`.
         $dir = __DIR__;
         for ($i = 0; $i < 6; $i++) {
             $dir = dirname($dir);

@@ -22,11 +22,21 @@ final class ConfigAndGuardTest extends TestCase
             self::assertSame('live', $cfg->environmentName());
         }
 
-        foreach ([true, 'true', 'TRUE', '1', 'on', 'yes'] as $truthy) {
-            $cfg = new Config(array_replace($base, ['sandbox' => $truthy]));
-            self::assertTrue($cfg->isSandbox(), 'Expected true for ' . var_export($truthy, true));
+        foreach ([true, 'true', 'TRUE', '1', 'on', 'yes', '', '   ', null, 'invalid-bool'] as $truthyOrUnset) {
+            $cfg = new Config(array_replace($base, ['sandbox' => $truthyOrUnset]));
+            self::assertTrue($cfg->isSandbox(), 'Expected true for ' . var_export($truthyOrUnset, true));
             self::assertSame('sandbox', $cfg->environmentName());
         }
+
+        self::assertTrue(Config::toBool('', true));
+        self::assertFalse(Config::toBool('', false));
+
+        // Published config/moncash.php must remain completely standalone (no package class references).
+        $configSource = (string) file_get_contents(__DIR__ . '/../../config/moncash.php');
+        self::assertStringNotContainsString('LouCov\\', $configSource);
+        self::assertIsBool($base['sandbox']);
+        self::assertIsBool($base['token_cache']['enabled']);
+        self::assertIsBool($base['events']);
     }
 
     public function test_production_guard_blocks_sandbox_when_enabled(): void
@@ -60,13 +70,24 @@ final class ConfigAndGuardTest extends TestCase
     {
         self::assertSame('ORD-2026-001', Guard::identifier('ORD-2026-001', 'Order id'));
 
+        self::assertSame('50937000000', Guard::normalizePhone('+509-3700-0000'));
+        self::assertSame('50937000000', Guard::normalizePhone('37000000'));
+        self::assertSame('50937000000', Guard::normalizePhone('0050937000000'));
+        self::assertNotSame(Guard::normalizePhone('50937000000'), Guard::normalizePhone('50237000000'));
+
         self::assertSame(1500, Guard::wholeAmount(1500));
         self::assertSame(1500, Guard::wholeAmount(1500.0));
         self::assertSame(1500, Guard::wholeAmount('1500'));
         self::assertSame(1500, Guard::wholeAmount(' 1500.00 '));
+        self::assertSame(500, Guard::wholeAmount('00500'));
+        self::assertSame(0, Guard::wholeAmount('000'));
 
         self::assertNull(Guard::wholeAmount(1500.5));
         self::assertNull(Guard::wholeAmount('1500.50'));
+        self::assertNull(Guard::wholeAmount('99999999999999999999999'));
+        self::assertNull(Guard::wholeAmount('-99999999999999999999999'));
+        self::assertNull(Guard::wholeAmount(1e20));
+        self::assertNull(Guard::wholeAmount((float) PHP_INT_MAX));
         self::assertNull(Guard::wholeAmount(NAN));
         self::assertNull(Guard::wholeAmount(INF));
         self::assertNull(Guard::wholeAmount('abc'));
@@ -91,23 +112,59 @@ final class ConfigAndGuardTest extends TestCase
         $order = Order::fromAmount('2500.00', 'ORD-42');
         self::assertSame(['amount' => 2500, 'orderId' => 'ORD-42'], $order->toArray());
 
-        try {
-            Order::fromAmount('2500.25', 'ORD-42');
-            self::fail('Expected InvalidArgumentException for fractional HTG.');
-        } catch (InvalidArgumentException) {
-            $this->addToAssertionCount(1);
+        foreach ([
+            fn () => Order::fromAmount('2500.25', 'ORD-42'),
+            fn () => new Order(150.99, 'ORD-42'),
+            fn () => new Order(true, 'ORD-42'),
+            fn () => new Order(0, 'ORD-42'),
+        ] as $invalidCall) {
+            try {
+                $invalidCall();
+                self::fail('Expected InvalidArgumentException for invalid order amount.');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
         }
-
-        $this->expectException(InvalidArgumentException::class);
-        Order::fromAmount(0, 'ORD-42');
     }
 
-    public function test_receiver_validates_phone_and_description_length(): void
+    public function test_receiver_validates_phone_description_and_reference(): void
     {
-        $receiver = new Receiver(500, '50937000000', 'Refund');
-        self::assertSame(500, $receiver->amount);
+        $auto = new Receiver(500, '50937000000', 'Refund');
+        self::assertSame(500, $auto->amount);
+        self::assertNotSame('', $auto->reference);
+        self::assertSame($auto->reference, $auto->toArray()['reference']);
 
-        $this->expectException(InvalidArgumentException::class);
-        new Receiver(500, '50937000000', str_repeat('x', 256));
+        $other = new Receiver(500, '50937000000', 'Refund');
+        self::assertNotSame($auto->reference, $other->reference);
+
+        $explicit = Receiver::fromAmount('500.00', '+509 37 00-00-00', 'Payout', 'PAYOUT-42');
+        self::assertSame([
+            'amount'    => 500,
+            'receiver'  => '+509 37 00-00-00',
+            'desc'      => 'Payout',
+            'reference' => 'PAYOUT-42',
+        ], $explicit->toArray());
+
+        foreach ([
+            fn () => Receiver::fromAmount(150.99, '50937000000', 'Payout', 'REF-1'),
+            fn () => Receiver::fromAmount('150.99', '50937000000', 'Payout', 'REF-1'),
+            fn () => new Receiver(150.99, '50937000000', 'Payout', 'REF-1'),
+            fn () => new Receiver(true, '50937000000', 'Payout', 'REF-1'),
+            fn () => new Receiver(500, '50937000000', 'Payout', ' REF-42 '),
+            fn () => new Receiver(500, 'not-a-phone', 'Refund'),
+            fn () => new Receiver(500, '509-xxxx-xxxx', 'Refund'),
+            fn () => new Receiver(500, '1234567', 'Refund'),
+            fn () => new Receiver(500, '50937000000', str_repeat('x', 256)),
+            fn () => new Receiver(500, '50937000000', 'Refund', ''),
+            fn () => new Receiver(500, '50937000000', 'Refund', '   '),
+            fn () => new Receiver(500, '50937000000', 'Refund', str_repeat('R', 65)),
+        ] as $invalidCall) {
+            try {
+                $invalidCall();
+                self::fail('Expected InvalidArgumentException.');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
     }
 }

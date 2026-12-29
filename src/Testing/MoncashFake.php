@@ -89,12 +89,12 @@ final class MoncashFake implements MoncashGateway
     // MoncashGateway
     // ---------------------------------------------------------------------
 
-    public function payment(int $amount, string $orderId): PaymentResponse
+    public function payment(mixed $amount, string $orderId): PaymentResponse
     {
-        new Order($amount, $orderId);
-        $this->record('payment', ['amount' => $amount, 'orderId' => $orderId]);
+        $order = Order::fromAmount($amount, $orderId);
+        $this->record('payment', ['amount' => $order->amount, 'orderId' => $order->orderId]);
 
-        return $this->resolve($this->payment, [$amount, $orderId], fn () => self::paymentResponse());
+        return $this->resolve($this->payment, [$order->amount, $order->orderId], fn () => self::paymentResponse());
     }
 
     public function paymentDetailsByTransactionId(string $transactionId): TransactionResponse
@@ -109,6 +109,16 @@ final class MoncashFake implements MoncashGateway
         );
     }
 
+    /**
+     * Back-compat alias of paymentDetailsByTransactionId().
+     *
+     * @deprecated Use paymentDetailsByTransactionId() instead.
+     */
+    public function paymentDetailsByTransationId(string $transactionId): TransactionResponse
+    {
+        return $this->paymentDetailsByTransactionId($transactionId);
+    }
+
     public function paymentDetailsByOrderId(string $orderId): TransactionResponse
     {
         Guard::identifier($orderId, 'Order id');
@@ -121,15 +131,24 @@ final class MoncashFake implements MoncashGateway
         );
     }
 
-    public function transfer(int $amount, string $receiver, string $desc = ''): TransferResponse
-    {
-        new Receiver($amount, $receiver, $desc);
-        $this->record('transfer', ['amount' => $amount, 'receiver' => $receiver, 'desc' => $desc]);
+    public function transfer(
+        mixed $amount,
+        string $receiver,
+        string $desc = '',
+        ?string $reference = null,
+    ): TransferResponse {
+        $dto = Receiver::fromAmount($amount, $receiver, $desc, $reference);
+        $this->record('transfer', [
+            'amount'    => $dto->amount,
+            'receiver'  => $dto->receiver,
+            'desc'      => $dto->desc,
+            'reference' => $dto->reference,
+        ]);
 
         return $this->resolve(
             $this->transferResponse,
-            [$amount, $receiver, $desc],
-            fn () => self::transferResponse($amount, $receiver),
+            [$dto->amount, $dto->receiver, $dto->desc, $dto->reference],
+            fn () => self::transferResponse($dto->amount, $dto->receiver, reference: $dto->reference),
         );
     }
 
@@ -188,18 +207,27 @@ final class MoncashFake implements MoncashGateway
         );
     }
 
-    public static function transferResponse(int $amount, string $receiver, ?string $transactionId = null): TransferResponse
-    {
+    public static function transferResponse(
+        int $amount,
+        string $receiver,
+        ?string $transactionId = null,
+        ?string $reference = null,
+    ): TransferResponse {
         $transfer = [
             'transaction_id' => $transactionId ?? (string) random_int(1_000_000_000, 9_999_999_999),
             'amount'         => $amount,
             'receiver'       => $receiver,
-            'message'        => 'successful',
+            'message'        => TransferResponse::SUCCESS_MESSAGE,
         ];
+
+        if ($reference !== null) {
+            $transfer['reference'] = $reference;
+        }
 
         return new TransferResponse(
             transfer: $transfer,
             raw: ['path' => '/Api/v1/Transfert', 'transfer' => $transfer, 'timestamp' => Carbon::now()->getTimestampMs(), 'status' => 200],
+            sentReference: $reference,
         );
     }
 
@@ -263,7 +291,7 @@ final class MoncashFake implements MoncashGateway
     }
 
     /**
-     * @param (Closure(int $amount, string $receiver, string $desc): bool)|null $callback
+     * @param (Closure(int $amount, string $receiver, string $desc, string $reference): bool)|null $callback
      */
     public function assertTransferSent(?Closure $callback = null): void
     {

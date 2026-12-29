@@ -1,5 +1,17 @@
 <?php
 
+$moncashBool = static function (mixed $value, bool $default): bool {
+    if (is_bool($value)) {
+        return $value;
+    }
+
+    if ($value === null || (is_string($value) && trim($value) === '')) {
+        return $default;
+    }
+
+    return filter_var($value, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) ?? $default;
+};
+
 return [
 
     /*
@@ -10,13 +22,14 @@ return [
     | When true, requests hit the MonCash sandbox environment. Set to false
     | in production to hit the live MonCash gateway.
     |
-    | The value is parsed with FILTER_VALIDATE_BOOL so that strings such as
-    | "false", "0", "off" or "no" are correctly understood as false (a plain
-    | `(bool) "false"` cast would evaluate to true).
+    | Parsed with pure PHP (no dependency on package classes) so that a
+    | published config/moncash.php never breaks Laravel boot if the package
+    | is removed later. Blank or invalid values (e.g. `MONCASH_SANDBOX=`)
+    | safely keep sandbox mode enabled.
     |
     */
 
-    'sandbox' => filter_var(env('MONCASH_SANDBOX', true), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) ?? true,
+    'sandbox' => $moncashBool(env('MONCASH_SANDBOX', true), true),
 
     /*
     |--------------------------------------------------------------------------
@@ -29,7 +42,7 @@ return [
     |
     */
 
-    'forbid_sandbox_in_production' => filter_var(env('MONCASH_FORBID_SANDBOX_IN_PRODUCTION', false), FILTER_VALIDATE_BOOL),
+    'forbid_sandbox_in_production' => $moncashBool(env('MONCASH_FORBID_SANDBOX_IN_PRODUCTION', false), false),
 
     /*
     |--------------------------------------------------------------------------
@@ -64,11 +77,11 @@ return [
     */
 
     'token_cache' => [
-        'enabled'    => filter_var(env('MONCASH_TOKEN_CACHE', true), FILTER_VALIDATE_BOOL),
-        'store'      => env('MONCASH_CACHE_STORE') ?: null,
-        'prefix'     => 'moncash:oauth_token',
-        'ttl_buffer' => 10, // seconds subtracted from `expires_in`
-        'lock_seconds' => 10, // anti-stampede lock (stores supporting locks only)
+        'enabled'      => $moncashBool(env('MONCASH_TOKEN_CACHE', true), true),
+        'store'        => env('MONCASH_CACHE_STORE') ?: null,
+        'prefix'       => 'moncash:oauth_token',
+        'ttl_buffer'   => 10, // seconds subtracted from `expires_in`
+        'lock_seconds' => 10, // minimum anti-stampede lock wait (stores supporting locks only)
     ],
 
     /*
@@ -78,10 +91,11 @@ return [
     |
     | `connect_timeout` and `timeout` are in seconds. `retries` is the number
     | of ADDITIONAL attempts made after a transient failure (network error,
-    | HTTP 429, 502, 503 or 504). Retries are only applied to idempotent
-    | endpoints (OAuth + lookups): `create_payment` and `transfer` are never
-    | retried automatically, to avoid duplicate payment sessions or a double
-    | money transfer.
+    | HTTP 408, 429, 500, 502, 503 or 504). Transient retries are only applied
+    | to idempotent endpoints (OAuth + lookups): `create_payment` and
+    | `transfer` are never retried on network/5xx failures. (An HTTP `401`
+    | revoked/expired bearer token is rejected before execution, so the client
+    | refreshes the OAuth token and replays the request once.)
     |
     */
 
@@ -120,7 +134,7 @@ return [
     |
     */
 
-    'events' => filter_var(env('MONCASH_EVENTS', true), FILTER_VALIDATE_BOOL),
+    'events' => $moncashBool(env('MONCASH_EVENTS', true), true),
 
     /*
     |--------------------------------------------------------------------------

@@ -34,11 +34,15 @@ final class MoncashApi implements MoncashGateway
     /**
      * Create a new payment request and return the hosted-page redirect URL.
      *
+     * Fractional amounts are rejected even when called from files without
+     * `strict_types=1`.
+     *
+     * @throws \InvalidArgumentException
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
      */
-    public function payment(int $amount, string $orderId): PaymentResponse
+    public function payment(mixed $amount, string $orderId): PaymentResponse
     {
-        return $this->payments->create(new Order($amount, $orderId));
+        return $this->payments->create(Order::fromAmount($amount, $orderId));
     }
 
     /**
@@ -64,14 +68,19 @@ final class MoncashApi implements MoncashGateway
     /**
      * Send money from the business wallet to a MonCash account.
      *
-     * Never retried automatically: on a timeout, check the outcome before
-     * sending again to avoid a double transfer.
+     * Never retried automatically: on a timeout, check the outcome using the
+     * transfer `reference` before sending again to avoid a double transfer.
      *
+     * @throws \InvalidArgumentException
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
      */
-    public function transfer(int $amount, string $receiver, string $desc = ''): TransferResponse
-    {
-        return $this->transfers->send(new Receiver($amount, $receiver, $desc));
+    public function transfer(
+        mixed $amount,
+        string $receiver,
+        string $desc = '',
+        ?string $reference = null,
+    ): TransferResponse {
+        return $this->transfers->send(Receiver::fromAmount($amount, $receiver, $desc, $reference));
     }
 
     /**

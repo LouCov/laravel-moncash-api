@@ -27,16 +27,12 @@ final class TransactionResponse
 
     public function transactionId(): ?string
     {
-        $value = $this->payment['transaction_id'] ?? null;
-
-        return $value !== null ? (string) $value : null;
+        return self::nonEmptyString($this->payment['transaction_id'] ?? null);
     }
 
     public function reference(): ?string
     {
-        $value = $this->payment['reference'] ?? null;
-
-        return $value !== null ? (string) $value : null;
+        return self::nonEmptyString($this->payment['reference'] ?? null);
     }
 
     /**
@@ -50,43 +46,56 @@ final class TransactionResponse
 
     public function message(): ?string
     {
-        $value = $this->payment['message'] ?? null;
-
-        return $value !== null ? (string) $value : null;
+        return self::nonEmptyString($this->payment['message'] ?? null);
     }
 
     public function payer(): ?string
     {
-        $value = $this->payment['payer'] ?? null;
-
-        return $value !== null ? (string) $value : null;
+        return self::nonEmptyString($this->payment['payer'] ?? null);
     }
 
     /**
-     * Whether MonCash reports the payment as completed.
+     * Whether MonCash reports the payment as completed with a valid
+     * non-empty transaction id.
      */
     public function isSuccessful(): bool
     {
-        return strcasecmp(trim((string) $this->message()), self::SUCCESS_MESSAGE) === 0
+        $message = $this->message();
+
+        return $message !== null
+            && strcasecmp($message, self::SUCCESS_MESSAGE) === 0
             && $this->transactionId() !== null;
     }
 
     /**
      * Server-side verification helper: the payment is successful AND belongs
-     * to the expected order AND has the expected amount (and transaction id
-     * when provided). Use it before marking an order as paid.
+     * to the expected order AND has the expected whole-HTG amount (and
+     * transaction id when provided). Fractional expected amounts are rejected
+     * even when called without `strict_types=1`.
      */
-    public function matches(string $expectedReference, int $expectedCost, ?string $expectedTransactionId = null): bool
-    {
-        if (!$this->isSuccessful()) {
+    public function matches(
+        string $expectedReference,
+        mixed $expectedCost,
+        ?string $expectedTransactionId = null,
+    ): bool {
+        $trimmedReference = trim($expectedReference);
+        $wholeExpectedCost = Guard::wholeAmount($expectedCost);
+
+        if (!$this->isSuccessful() || $trimmedReference === '' || $wholeExpectedCost === null || $wholeExpectedCost <= 0) {
             return false;
         }
 
-        if ($this->reference() !== $expectedReference || $this->cost() !== $expectedCost) {
+        if ($this->reference() !== $trimmedReference || $this->cost() !== $wholeExpectedCost) {
             return false;
         }
 
-        return $expectedTransactionId === null || $this->transactionId() === $expectedTransactionId;
+        if ($expectedTransactionId === null) {
+            return true;
+        }
+
+        $trimmedTransactionId = trim($expectedTransactionId);
+
+        return $trimmedTransactionId !== '' && $this->transactionId() === $trimmedTransactionId;
     }
 
     /**
@@ -95,5 +104,16 @@ final class TransactionResponse
     public function toArray(): array
     {
         return $this->raw + ['payment' => $this->payment];
+    }
+
+    private static function nonEmptyString(mixed $value): ?string
+    {
+        if (!is_string($value) && !is_int($value) && !is_float($value)) {
+            return null;
+        }
+
+        $trimmed = trim((string) $value);
+
+        return $trimmed === '' ? null : $trimmed;
     }
 }

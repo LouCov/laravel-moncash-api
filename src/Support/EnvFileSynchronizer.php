@@ -118,21 +118,20 @@ final class EnvFileSynchronizer
      */
     private function unsyncFile(string $path): array
     {
-        if (!is_file($path) || !is_readable($path)) {
+        $targetPath = $this->resolveTargetPath($path);
+        if ($targetPath === null) {
             return [];
         }
 
-        $handle = @fopen($path, 'r+');
-        if ($handle === false) {
+        // Lock a dedicated lockfile outside the target inode so concurrent
+        // runs stay serialized even after atomic rename() replaces the file.
+        $lockHandle = $this->acquireLock($targetPath);
+        if ($lockHandle === null) {
             return [];
         }
 
         try {
-            if (!flock($handle, LOCK_EX)) {
-                return [];
-            }
-
-            $content = stream_get_contents($handle);
+            $content = @file_get_contents($targetPath);
             if ($content === false) {
                 return [];
             }
@@ -150,7 +149,7 @@ final class EnvFileSynchronizer
             foreach ($lines as $line) {
                 $matched = false;
                 foreach ($keys as $key) {
-                    if (preg_match('/^[ \t]*' . preg_quote($key, '/') . '[ \t]*=/', $line)) {
+                    if (preg_match('/^[ \t]*(?:export[ \t]+)?' . preg_quote($key, '/') . '[ \t]*=/', $line)) {
                         $removed[] = $key;
                         $matched   = true;
                         break;
@@ -168,7 +167,7 @@ final class EnvFileSynchronizer
             // Trim trailing blank lines and ensure a single trailing newline.
             $newContent = rtrim(implode(PHP_EOL, $filtered)) . PHP_EOL;
 
-            if (!$this->writeAtomically($path, $newContent)) {
+            if (!$this->writeAtomically($targetPath, $newContent)) {
                 return [];
             }
 
@@ -176,8 +175,7 @@ final class EnvFileSynchronizer
         } catch (Throwable) {
             return [];
         } finally {
-            flock($handle, LOCK_UN);
-            fclose($handle);
+            $this->releaseLock($lockHandle);
         }
     }
 
@@ -186,23 +184,20 @@ final class EnvFileSynchronizer
      */
     private function syncFile(string $path): array
     {
-        if (!is_file($path) || !is_readable($path)) {
+        $targetPath = $this->resolveTargetPath($path);
+        if ($targetPath === null) {
             return [];
         }
 
-        // Open in read+write and take an exclusive advisory lock so that
-        // parallel `package:discover` runs (CI, etc.) don't race.
-        $handle = @fopen($path, 'r+');
-        if ($handle === false) {
+        // Lock a dedicated lockfile outside the target inode so concurrent
+        // runs stay serialized even after atomic rename() replaces the file.
+        $lockHandle = $this->acquireLock($targetPath);
+        if ($lockHandle === null) {
             return [];
         }
 
         try {
-            if (!flock($handle, LOCK_EX)) {
-                return [];
-            }
-
-            $content = stream_get_contents($handle);
+            $content = @file_get_contents($targetPath);
             if ($content === false) {
                 return [];
             }
@@ -214,7 +209,7 @@ final class EnvFileSynchronizer
 
             $newContent = $this->appendBlock($content, $missing);
 
-            if (!$this->writeAtomically($path, $newContent)) {
+            if (!$this->writeAtomically($targetPath, $newContent)) {
                 return [];
             }
 
@@ -224,8 +219,7 @@ final class EnvFileSynchronizer
             // user can always fall back to `php artisan moncash:install`.
             return [];
         } finally {
-            flock($handle, LOCK_UN);
-            fclose($handle);
+            $this->releaseLock($lockHandle);
         }
     }
 
@@ -237,7 +231,7 @@ final class EnvFileSynchronizer
         $missing = [];
 
         foreach (self::VARIABLES as $variable) {
-            $pattern = '/^[ \t]*' . preg_quote($variable['key'], '/') . '[ \t]*=/m';
+            $pattern = '/^[ \t]*(?:export[ \t]+)?' . preg_quote($variable['key'], '/') . '[ \t]*=/m';
             if (!preg_match($pattern, $content)) {
                 $missing[] = $variable;
             }
@@ -281,6 +275,58 @@ final class EnvFileSynchronizer
         }
 
         return $key . '=' . $value;
+    }
+
+    /**
+     * Resolve symlinks (e.g. zero-downtime deployments where `current/.env`
+     * points to `shared/.env`) so atomic rename updates the target file
+     * instead of replacing the symlink with a regular file.
+     */
+    private function resolveTargetPath(string $path): ?string
+    {
+        $resolved = is_link($path) ? realpath($path) : $path;
+
+        if ($resolved === false || !is_file($resolved) || !is_readable($resolved) || !is_writable($resolved)) {
+            return null;
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * Acquire an exclusive lock on a stable lockfile whose inode is never
+     * replaced by rename(), avoiding races on concurrent runs without leaving
+     * lockfiles inside the host application directory.
+     *
+     * @return resource|null
+     */
+    private function acquireLock(string $targetPath): mixed
+    {
+        $lockPath = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR)
+            . DIRECTORY_SEPARATOR
+            . '.moncash-env-' . sha1($targetPath) . '.lock';
+
+        $handle = @fopen($lockPath, 'c');
+        if ($handle === false) {
+            return null;
+        }
+
+        if (!flock($handle, LOCK_EX)) {
+            fclose($handle);
+
+            return null;
+        }
+
+        return $handle;
+    }
+
+    /**
+     * @param resource $handle
+     */
+    private function releaseLock(mixed $handle): void
+    {
+        @flock($handle, LOCK_UN);
+        @fclose($handle);
     }
 
     private function writeAtomically(string $path, string $content): bool

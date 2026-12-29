@@ -170,10 +170,14 @@ final class Config
         return $value;
     }
 
-    private static function toBool(mixed $value, bool $default): bool
+    public static function toBool(mixed $value, bool $default): bool
     {
         if (is_bool($value)) {
             return $value;
+        }
+
+        if ($value === null || (is_string($value) && trim($value) === '')) {
+            return $default;
         }
 
         return filter_var($value, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) ?? $default;

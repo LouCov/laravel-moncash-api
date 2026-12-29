@@ -2,14 +2,17 @@
 
 namespace LouCov\LaravelMonCashApi\Tests\Feature;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use InvalidArgumentException;
 use LouCov\LaravelMonCashApi\Events\MoncashAccessTokenIssued;
 use LouCov\LaravelMonCashApi\Events\MoncashRequestFailed;
 use LouCov\LaravelMonCashApi\Events\MoncashRequestSucceeded;
 use LouCov\LaravelMonCashApi\Exceptions\AuthenticationException;
+use LouCov\LaravelMonCashApi\Exceptions\MoncashConnectionException;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException;
 use LouCov\LaravelMonCashApi\Facades\MoncashApi;
 use LouCov\LaravelMonCashApi\Tests\TestCase;
@@ -152,21 +155,25 @@ final class AuthenticationAndClientTest extends TestCase
             self::assertSame(1, $notFoundCalls);
         }
 
-        // 3) Non-idempotent CreatePayment is NEVER retried automatically.
+        // 3) Non-idempotent CreatePayment is NEVER retried automatically AND
+        //    reports isRetryable() === false just like Transfert.
         try {
             MoncashApi::payment(1000, 'ORD-NO-RETRY');
             self::fail('Expected MoncashRequestException on 504.');
         } catch (MoncashRequestException $e) {
-            self::assertTrue($e->isRetryable());
+            self::assertFalse($e->isRetryable());
+            self::assertSame(504, $e->statusCode());
             self::assertSame(1, $createCalls);
         }
 
-        // 4) Non-idempotent Transfert is NEVER retried automatically (prevents double payout).
+        // 4) Non-idempotent Transfert is NEVER retried automatically AND marks
+        //    the exception non-retryable while preserving transferReference().
         try {
             MoncashApi::transfer(1000, '50937000000', 'Payout');
             self::fail('Expected MoncashRequestException on 502.');
         } catch (MoncashRequestException $e) {
-            self::assertTrue($e->isRetryable());
+            self::assertFalse($e->isRetryable());
+            self::assertNotNull($e->transferReference());
             self::assertSame(1, $transferCalls);
         }
     }
@@ -208,5 +215,463 @@ final class AuthenticationAndClientTest extends TestCase
 
         $this->expectException(MoncashRequestException::class);
         MoncashApi::paymentDetailsByOrderId('ORD-302');
+    }
+
+    public function test_fractional_amounts_are_rejected_without_strict_types_and_make_no_http_calls(): void
+    {
+        Http::fake();
+
+        foreach ([
+            fn () => MoncashApi::payment(150.99, 'ORD-DEC-1'),
+            fn () => MoncashApi::payment('150.99', 'ORD-DEC-2'),
+            fn () => MoncashApi::payment(true, 'ORD-BOOL'),
+            fn () => MoncashApi::transfer(150.99, '50937000000', 'Payout', 'REF-DEC-1'),
+            fn () => MoncashApi::transfer('150.99', '50937000000', 'Payout', 'REF-DEC-2'),
+            fn () => MoncashApi::transfer(true, '50937000000', 'Payout', 'REF-BOOL'),
+        ] as $call) {
+            try {
+                $call();
+                self::fail('Expected InvalidArgumentException for fractional HTG amount.');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        Http::assertNothingSent();
+    }
+
+    public function test_transfer_sends_reference_in_payload_and_auto_generates_when_omitted(): void
+    {
+        $capturedPayloads = [];
+
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'tok', 'expires_in' => 59], 200),
+            '*/Api/v1/Transfert' => function (Request $request) use (&$capturedPayloads) {
+                $capturedPayloads[] = $request->data();
+
+                return Http::response([
+                    'path' => '/Api/v1/Transfert',
+                    'transfer' => [
+                        'transaction_id' => 'TR-1001',
+                        'amount'         => 500,
+                        'receiver'       => '50937000000',
+                        'message'        => 'successful',
+                        'desc'           => 'Payout',
+                        'reference'      => $request->data()['reference'] ?? null,
+                    ],
+                    'status' => 200,
+                ], 200);
+            },
+        ]);
+
+        $explicit = MoncashApi::transfer(500, '50937000000', 'Payout', 'REF-42');
+        self::assertTrue($explicit->isSuccessful());
+        self::assertSame('TR-1001', $explicit->transactionId());
+        self::assertSame([
+            'amount'    => 500,
+            'receiver'  => '50937000000',
+            'desc'      => 'Payout',
+            'reference' => 'REF-42',
+        ], $capturedPayloads[0]);
+
+        $auto = MoncashApi::transfer(500, '50937000000', 'Payout');
+        self::assertTrue($auto->isSuccessful());
+        self::assertIsString($capturedPayloads[1]['reference'] ?? null);
+        self::assertNotSame('', trim((string) $capturedPayloads[1]['reference']));
+        self::assertSame($capturedPayloads[1]['reference'], $auto->reference());
+    }
+
+    public function test_transfer_rejects_incomplete_or_failed_http_200_responses(): void
+    {
+        Event::fake([MoncashRequestSucceeded::class, MoncashRequestFailed::class]);
+
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'tok', 'expires_in' => 59], 200),
+            '*/Api/v1/Transfert' => Http::sequence()
+                ->push([], 200)
+                ->push(['transfer' => ['transaction_id' => '', 'message' => 'successful', 'amount' => 500, 'receiver' => '50937000000']], 200)
+                ->push(['transfer' => ['transaction_id' => 'TR-1', 'message' => 'failed', 'amount' => 500, 'receiver' => '50937000000']], 200)
+                ->push(['transfer' => ['transaction_id' => 'TR-1', 'amount' => 400, 'receiver' => '50937000000', 'message' => 'successful']], 200)
+                ->push(['transfer' => ['transaction_id' => 'TR-1', 'amount' => 500, 'receiver' => '50999999999', 'message' => 'successful']], 200)
+                ->push(['transfer' => ['transaction_id' => 'TR-1', 'receiver' => '50937000000', 'message' => 'successful']], 200)
+                ->push(['transfer' => ['transaction_id' => 'TR-1', 'amount' => 500, 'message' => 'successful']], 200)
+                ->push(['transfer' => ['transaction_id' => 'TR-1', 'amount' => 500, 'receiver' => '50237000000', 'message' => 'successful']], 200)
+                ->push(['transfer' => ['transaction_id' => 'TR-1', 'amount' => 500, 'receiver' => '50937000000', 'reference' => 'OTHER-REF', 'message' => 'successful']], 200),
+        ]);
+
+        for ($i = 1; $i <= 9; $i++) {
+            try {
+                MoncashApi::transfer(500, '50937000000', 'Payout', "REF-BAD-{$i}");
+                self::fail("Expected MoncashRequestException for invalid transfer response #{$i}.");
+            } catch (MoncashRequestException $e) {
+                self::assertSame("REF-BAD-{$i}", $e->transferReference());
+                self::assertSame(200, $e->statusCode());
+                self::assertFalse($e->isRetryable());
+            }
+        }
+
+        // Malformed HTTP 200 transfer responses must never emit MoncashRequestSucceeded for `transfer`.
+        Event::assertNotDispatched(MoncashRequestSucceeded::class, fn (MoncashRequestSucceeded $e): bool => $e->endpoint === 'transfer');
+        Event::assertDispatchedTimes(MoncashRequestFailed::class, 9);
+    }
+
+    public function test_malformed_http_200_payment_and_transaction_responses_are_rejected(): void
+    {
+        Event::fake([MoncashRequestSucceeded::class, MoncashRequestFailed::class]);
+
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'tok', 'expires_in' => 59], 200),
+            '*/Api/v1/CreatePayment' => Http::sequence()
+                ->push(['payment_token' => ['token' => true]], 202)
+                ->push(['payment_token' => ['token' => 'valid-token']], 202)
+                ->push(['payment_token' => ['token' => 'valid-token', 'created' => 'invalid', 'expired' => 'invalid']], 202)
+                ->push(['payment_token' => ['token' => 'valid-token', 'created' => '2026-12-29 12:00:00:000', 'expired' => '2026-12-29 12:00:00:000']], 202)
+                ->push(['payment_token' => ['token' => 'valid-token', 'created' => '2026-12-29 12:10:00:000', 'expired' => '2026-12-29 12:00:00:000']], 202),
+            '*/Api/v1/RetrieveOrderPayment' => Http::sequence()
+                ->push([], 200)
+                ->push(['payment' => []], 200)
+                ->push(['payment' => ['reference' => 'ORD-OTHER', 'transaction_id' => 'TX-9', 'cost' => 500, 'message' => 'successful']], 200),
+            '*/Api/v1/RetrieveTransactionPayment' => Http::response([
+                'payment' => ['reference' => 'ORD-1', 'transaction_id' => 'TX-OTHER', 'cost' => 500, 'message' => 'successful'],
+            ], 200),
+        ]);
+
+        for ($i = 1; $i <= 5; $i++) {
+            try {
+                MoncashApi::payment(500, "ORD-BAD-TOK-{$i}");
+                self::fail("Expected MoncashRequestException for malformed payment token #{$i}.");
+            } catch (MoncashRequestException $e) {
+                self::assertSame(202, $e->statusCode());
+                self::assertFalse($e->isRetryable());
+            }
+        }
+
+        for ($i = 1; $i <= 3; $i++) {
+            try {
+                MoncashApi::paymentDetailsByOrderId("ORD-EMPTY-{$i}");
+                self::fail("Expected MoncashRequestException for invalid retrieve order response #{$i}.");
+            } catch (MoncashRequestException $e) {
+                self::assertSame(200, $e->statusCode());
+            }
+        }
+
+        try {
+            MoncashApi::paymentDetailsByTransactionId('TX-WANTED');
+            self::fail('Expected MoncashRequestException for mismatched transaction_id.');
+        } catch (MoncashRequestException $e) {
+            self::assertSame(200, $e->statusCode());
+        }
+
+        Event::assertNotDispatched(MoncashRequestSucceeded::class, fn (MoncashRequestSucceeded $e): bool => $e->endpoint !== 'oauth');
+        Event::assertDispatchedTimes(MoncashRequestFailed::class, 9);
+    }
+
+    public function test_listener_exception_never_masks_completed_transfer(): void
+    {
+        Event::listen(MoncashRequestSucceeded::class, static function (MoncashRequestSucceeded $event): void {
+            if ($event->endpoint === 'transfer') {
+                throw new \RuntimeException('Logging backend unavailable');
+            }
+        });
+
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'tok', 'expires_in' => 59], 200),
+            '*/Api/v1/Transfert' => Http::response([
+                'transfer' => [
+                    'transaction_id' => 'TR-SAFE-1',
+                    'amount'         => 500,
+                    'receiver'       => '50937000000',
+                    'message'        => 'successful',
+                ],
+                'status' => 200,
+            ], 200),
+        ]);
+
+        $transfer = MoncashApi::transfer(500, '50937000000', 'Payout', 'REF-SAFE-1');
+        self::assertTrue($transfer->isSuccessful());
+        self::assertSame('TR-SAFE-1', $transfer->transactionId());
+    }
+
+    public function test_missing_endpoint_config_preserves_transfer_reference_and_non_retryable(): void
+    {
+        config()->set('moncash.endpoints.sandbox.api', '');
+
+        try {
+            MoncashApi::transfer(500, '50937000000', 'Payout', 'REF-CFG-ERR');
+            self::fail('Expected MoncashException for missing endpoint.');
+        } catch (\LouCov\LaravelMonCashApi\Exceptions\MoncashException $e) {
+            self::assertSame('REF-CFG-ERR', $e->transferReference());
+            self::assertFalse($e->isRetryable());
+        }
+    }
+
+    public function test_cache_store_failure_is_wrapped_in_authentication_exception(): void
+    {
+        config()->set('moncash.token_cache.enabled', true);
+        config()->set('moncash.token_cache.store', 'nonexistent_store');
+
+        try {
+            MoncashApi::paymentDetailsByOrderId('ORD-CACHE-ERR');
+            self::fail('Expected AuthenticationException for invalid cache store.');
+        } catch (AuthenticationException $e) {
+            self::assertStringContainsString('cache store', $e->getMessage());
+        }
+    }
+
+    public function test_concurrent_401_does_not_evict_freshly_refreshed_token(): void
+    {
+        $auth = $this->app->make(\LouCov\LaravelMonCashApi\Authentication::class);
+        $config = $this->app->make(\LouCov\LaravelMonCashApi\Support\Config::class);
+        $store = $this->app->make('cache')->store();
+
+        $store->put($config->tokenCacheKey(), 'fresh-token-2', 49);
+
+        $auth->forgetAccessTokenIfMatches('stale-token-1');
+        self::assertSame('fresh-token-2', $store->get($config->tokenCacheKey()));
+
+        $auth->forgetAccessTokenIfMatches('fresh-token-2');
+        self::assertNull($store->get($config->tokenCacheKey()));
+
+        // Simulate TOCTOU: another worker writes a new token right before this
+        // worker enters the renewal lock to evict its stale token.
+        $racingStore = new class($config->tokenCacheKey()) extends \Illuminate\Cache\ArrayStore {
+            public function __construct(private readonly string $cacheKey)
+            {
+                parent::__construct();
+            }
+
+            public function lock($name, $seconds = 0, $owner = null): \Illuminate\Contracts\Cache\Lock
+            {
+                $store = $this;
+                $cacheKey = $this->cacheKey;
+
+                return new class($store, $cacheKey) implements \Illuminate\Contracts\Cache\Lock {
+                    public function __construct(
+                        private readonly \Illuminate\Cache\ArrayStore $store,
+                        private readonly string $cacheKey,
+                    ) {
+                    }
+
+                    public function get($callback = null)
+                    {
+                        $this->store->put($this->cacheKey, 'fresh-token-3', 49);
+
+                        return is_callable($callback) ? $callback() : true;
+                    }
+
+                    public function block($seconds, $callback = null)
+                    {
+                        $this->store->put($this->cacheKey, 'fresh-token-3', 49);
+
+                        return is_callable($callback) ? $callback() : true;
+                    }
+
+                    public function release(): bool { return true; }
+                    public function owner(): string { return 'owner'; }
+                    public function forceRelease(): void {}
+                };
+            }
+        };
+        $racingStore->put($config->tokenCacheKey(), 'stale-token-1', 49);
+
+        $racingFactory = new class($racingStore) implements \Illuminate\Contracts\Cache\Factory {
+            public function __construct(private readonly \Illuminate\Cache\ArrayStore $store) {}
+            public function store($name = null): \Illuminate\Contracts\Cache\Repository
+            {
+                return new \Illuminate\Cache\Repository($this->store);
+            }
+        };
+
+        $racingAuth = new \LouCov\LaravelMonCashApi\Authentication(
+            $config,
+            $this->app->make(\Illuminate\Http\Client\Factory::class),
+            $racingFactory,
+        );
+
+        $racingAuth->forgetAccessTokenIfMatches('stale-token-1');
+        self::assertSame('fresh-token-3', $racingStore->get($config->tokenCacheKey()));
+    }
+
+    public function test_401_lock_timeout_never_replays_rejected_token_and_never_clobbers_cache(): void
+    {
+        $timeoutStore = new class extends \Illuminate\Cache\ArrayStore {
+            public function lock($name, $seconds = 0, $owner = null): \Illuminate\Contracts\Cache\Lock
+            {
+                return new class implements \Illuminate\Contracts\Cache\Lock {
+                    public function get($callback = null)
+                    {
+                        return false;
+                    }
+
+                    public function block($seconds, $callback = null)
+                    {
+                        throw new \Illuminate\Contracts\Cache\LockTimeoutException('Lock timed out');
+                    }
+
+                    public function release(): bool { return true; }
+                    public function owner(): string { return 'owner'; }
+                    public function forceRelease(): void {}
+                };
+            }
+        };
+
+        $config = $this->app->make(\LouCov\LaravelMonCashApi\Support\Config::class);
+        $timeoutStore->put($config->tokenCacheKey(), 'stale-token-1', 49);
+
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'fresh-token-timeout', 'expires_in' => 59], 200),
+        ]);
+
+        $timeoutFactory = new class($timeoutStore) implements \Illuminate\Contracts\Cache\Factory {
+            public function __construct(private readonly \Illuminate\Cache\ArrayStore $store) {}
+            public function store($name = null): \Illuminate\Contracts\Cache\Repository
+            {
+                return new \Illuminate\Cache\Repository($this->store);
+            }
+        };
+
+        $auth = new \LouCov\LaravelMonCashApi\Authentication(
+            $config,
+            $this->app->make(\Illuminate\Http\Client\Factory::class),
+            $timeoutFactory,
+        );
+
+        $token = $auth->refreshAccessTokenIfMatches('stale-token-1');
+        self::assertSame('fresh-token-timeout', $token);
+        // Must not overwrite the cache entry outside the renewal lock.
+        self::assertSame('stale-token-1', $timeoutStore->get($config->tokenCacheKey()));
+    }
+
+    public function test_cache_put_returning_false_reports_zero_cached_seconds(): void
+    {
+        Event::fake([MoncashAccessTokenIssued::class]);
+
+        $failingPutStore = new class extends \Illuminate\Cache\ArrayStore {
+            public function put($key, $value, $seconds): bool
+            {
+                return false;
+            }
+        };
+
+        $failingPutFactory = new class($failingPutStore) implements \Illuminate\Contracts\Cache\Factory {
+            public function __construct(private readonly \Illuminate\Cache\ArrayStore $store) {}
+            public function store($name = null): \Illuminate\Contracts\Cache\Repository
+            {
+                return new \Illuminate\Cache\Repository($this->store);
+            }
+        };
+
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'tok-no-store', 'expires_in' => 59], 200),
+        ]);
+
+        $auth = new \LouCov\LaravelMonCashApi\Authentication(
+            $this->app->make(\LouCov\LaravelMonCashApi\Support\Config::class),
+            $this->app->make(\Illuminate\Http\Client\Factory::class),
+            $failingPutFactory,
+            $this->app->make(\Illuminate\Contracts\Events\Dispatcher::class),
+        );
+
+        self::assertSame('tok-no-store', $auth->getAccessToken());
+        Event::assertDispatched(
+            MoncashAccessTokenIssued::class,
+            fn (MoncashAccessTokenIssued $e): bool => $e->expiresIn === 59 && $e->cachedForSeconds === 0,
+        );
+    }
+
+    public function test_sensitive_token_parameters_are_annotated(): void
+    {
+        $writeMethod = new \ReflectionMethod(\LouCov\LaravelMonCashApi\Authentication::class, 'writeCachedToken');
+        $writeTokenParam = $writeMethod->getParameters()[2];
+        self::assertNotEmpty($writeTokenParam->getAttributes(\SensitiveParameter::class));
+
+        $refreshMethod = new \ReflectionMethod(\LouCov\LaravelMonCashApi\Authentication::class, 'refreshAccessTokenIfMatches');
+        self::assertNotEmpty($refreshMethod->getParameters()[0]->getAttributes(\SensitiveParameter::class));
+    }
+
+    public function test_transfer_replays_once_on_401_with_same_reference_and_preserves_reference_when_omitted_by_gateway(): void
+    {
+        $oauthCalls = 0;
+        $seenReferences = [];
+
+        Http::fake([
+            '*/Api/oauth/token' => function () use (&$oauthCalls) {
+                $oauthCalls++;
+
+                return Http::response(['access_token' => "tok-{$oauthCalls}", 'expires_in' => 59], 200);
+            },
+            '*/Api/v1/Transfert' => function (Request $request) use (&$seenReferences) {
+                $seenReferences[] = $request->data()['reference'] ?? null;
+
+                if (count($seenReferences) === 1) {
+                    return Http::response(['error' => 'invalid_token'], 401);
+                }
+
+                // Official Digicel Transfert response omits `reference` and formats receiver locally:
+                return Http::response([
+                    'path' => '/Api/v1/Transfert',
+                    'transfer' => [
+                        'transaction_id' => 'TR-401-OK',
+                        'amount'         => 500.0,
+                        'receiver'       => '37000000',
+                        'message'        => 'successful',
+                        'desc'           => 'Payout',
+                    ],
+                    'status' => 200,
+                ], 200);
+            },
+        ]);
+
+        $transfer = MoncashApi::transfer(500, '+509-3700-0000', 'Payout');
+
+        self::assertTrue($transfer->isSuccessful());
+        self::assertSame(2, $oauthCalls);
+        self::assertCount(2, $seenReferences);
+        self::assertSame($seenReferences[0], $seenReferences[1]);
+        self::assertSame($seenReferences[0], $transfer->reference());
+    }
+
+    public function test_transfer_connection_exception_exposes_auto_generated_reference_and_is_not_retryable(): void
+    {
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'tok', 'expires_in' => 59], 200),
+            '*/Api/v1/Transfert' => fn () => throw new ConnectionException('cURL error 28: Operation timed out with Authorization: Bearer secret.jwt.val'),
+        ]);
+
+        try {
+            MoncashApi::transfer(500, '50937000000', 'Payout');
+            self::fail('Expected MoncashConnectionException.');
+        } catch (MoncashConnectionException $e) {
+            self::assertFalse($e->isRetryable());
+            self::assertNotNull($e->transferReference());
+            self::assertSame(32, strlen((string) $e->transferReference()));
+            self::assertNull($e->getPrevious());
+            self::assertStringNotContainsString('secret.jwt.val', $e->getMessage());
+        }
+    }
+
+    public function test_token_issued_event_is_dispatched_even_when_token_cache_is_disabled(): void
+    {
+        Event::fake([MoncashAccessTokenIssued::class]);
+        config()->set('moncash.token_cache.enabled', false);
+
+        Http::fake([
+            '*/Api/oauth/token' => Http::response(['access_token' => 'uncached-tok', 'expires_in' => 59], 200),
+            '*/Api/v1/RetrieveOrderPayment' => Http::response([
+                'payment' => [
+                    'reference'      => 'ORD-NOCACHE',
+                    'transaction_id' => 'TX-NOCACHE',
+                    'cost'           => 1000,
+                    'message'        => 'successful',
+                ],
+            ], 200),
+        ]);
+
+        MoncashApi::paymentDetailsByOrderId('ORD-NOCACHE');
+
+        Event::assertDispatched(
+            MoncashAccessTokenIssued::class,
+            fn (MoncashAccessTokenIssued $e): bool => $e->expiresIn === 59 && $e->cachedForSeconds === 0,
+        );
     }
 }

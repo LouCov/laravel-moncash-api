@@ -36,12 +36,25 @@ Use one of the following private channels instead:
 
 ## Security Practices in This Package
 
-- **No secret leakage:** OAuth credentials and bearer tokens are never included
-  in dispatched events, and sensitive keys (`access_token`, `secret_key`,
-  `token`, etc.) are redacted from exception contexts.
-- **Safe retry semantics:** non-idempotent money operations (`CreatePayment`,
-  `Transfert`) are never retried automatically, preventing duplicate sessions
-  or double payouts on network timeouts.
+- **No secret or PII leakage:** OAuth credentials and bearer tokens are never
+  included in dispatched events; `#[SensitiveParameter]` hides bearer tokens
+  from exception stack traces on **PHP 8.2+** (ignored by PHP 8.1); transport
+  exceptions are detached from raw Guzzle request objects; sensitive keys
+  (`access_token`, `accessToken`, `payment_token`, `client-secret`, `client_id`,
+  `secret_key`, `business_key`, `token`, etc.), inline `Bearer`/`Basic`/JWT
+  strings, JSON-quoted secrets, and `key=value` pairs are redacted; phone
+  numbers (`payer`, `receiver`, `account`) are partially masked.
+- **Safe retry semantics:** network errors, timeouts, `429`, and `5xx`
+  responses are **never** retried on `CreatePayment` or `Transfert`; once a
+  non-idempotent request has been sent, every failure reports
+  `isRetryable() === false`, and transfer errors always expose
+  `$e->transferReference()` for manual reconciliation (even when endpoint
+  configuration is missing or OAuth fails before sending). Only an HTTP
+  `401 Unauthorized` (expired/revoked OAuth token rejected before gateway
+  execution, per RFC 9110 §15.5.2) triggers a conditional token eviction and
+  single replay.
+- **Isolated observability:** exceptions thrown inside event listeners never
+  mask the result of a payment, transfer, or authentication call.
 - **Server-side verification:** MonCash callbacks and webhooks are unsigned;
   always re-fetch transaction details from the gateway and validate them with
   `TransactionResponse::matches()` before fulfilling an order.

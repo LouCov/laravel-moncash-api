@@ -15,9 +15,10 @@ interface MoncashGateway
     /**
      * Create a new payment request and return the hosted-page redirect URL.
      *
+     * @throws \InvalidArgumentException
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
      */
-    public function payment(int $amount, string $orderId): PaymentResponse;
+    public function payment(mixed $amount, string $orderId): PaymentResponse;
 
     /**
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
@@ -32,7 +33,13 @@ interface MoncashGateway
     /**
      * Send money from the business wallet to a MonCash account.
      *
+     * @throws \InvalidArgumentException
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
      */
-    public function transfer(int $amount, string $receiver, string $desc = ''): TransferResponse;
+    public function transfer(
+        mixed $amount,
+        string $receiver,
+        string $desc = '',
+        ?string $reference = null,
+    ): TransferResponse;
 }

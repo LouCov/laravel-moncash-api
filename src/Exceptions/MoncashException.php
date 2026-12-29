@@ -15,9 +15,13 @@ use Throwable;
 class MoncashException extends RuntimeException
 {
     /**
-     * HTTP statuses considered transient: the same call may succeed later.
+     * HTTP statuses considered transient: the same call may succeed later
+     * (unless the operation was a non-idempotent money transfer whose outcome
+     * is uncertain).
      */
     public const RETRYABLE_STATUSES = [408, 429, 500, 502, 503, 504];
+
+    protected ?bool $retryableOverride = null;
 
     /**
      * @param array<string, mixed> $context
@@ -40,6 +44,45 @@ class MoncashException extends RuntimeException
     }
 
     /**
+     * Merge additional diagnostic metadata (e.g. `transfer_reference`) into
+     * the exception context without overwriting existing keys.
+     *
+     * @param  array<string, mixed> $extra
+     * @return $this
+     */
+    public function withContext(array $extra): static
+    {
+        $this->context = $extra + $this->context;
+
+        return $this;
+    }
+
+    /**
+     * Force `isRetryable()` to return false (used on money transfer errors
+     * whose execution state on the gateway is uncertain).
+     *
+     * @return $this
+     */
+    public function markNonRetryable(): static
+    {
+        $this->retryableOverride = false;
+
+        return $this;
+    }
+
+    /**
+     * Transfer reference attached to this error when the exception occurred
+     * during `transfer()`, allowing callers to reconcile the payout before
+     * deciding whether to re-issue it.
+     */
+    public function transferReference(): ?string
+    {
+        $ref = $this->context['transfer_reference'] ?? null;
+
+        return is_string($ref) && trim($ref) !== '' ? $ref : null;
+    }
+
+    /**
      * HTTP status returned by MonCash, or null when the error did not come
      * from an HTTP response (configuration, network...).
      */
@@ -51,20 +94,35 @@ class MoncashException extends RuntimeException
     }
 
     /**
-     * Whether retrying the same operation later may succeed (gateway outage,
-     * rate limiting, network failure).
+     * Whether retrying the same operation later is safe and may succeed
+     * (gateway outage, rate limiting, network failure on idempotent calls).
+     * Always false for transfer failures whose outcome on MonCash is uncertain.
      */
     public function isRetryable(): bool
     {
+        if ($this->retryableOverride !== null) {
+            return $this->retryableOverride;
+        }
+
         return in_array($this->statusCode(), self::RETRYABLE_STATUSES, true);
     }
 
     /**
-     * Whether the gateway rejected the credentials or the access token.
+     * Whether the gateway rejected the credentials or the access token (HTTP 401).
      */
     public function isAuthError(): bool
     {
-        return in_array($this->statusCode(), [401, 403], true);
+        return $this->statusCode() === 401;
+    }
+
+    /**
+     * Whether the gateway returned HTTP 403 Forbidden. Note: MonCash also
+     * uses 403 for business limits such as Maximum Account Balance on
+     * transfers, so 403 is intentionally distinct from `isAuthError()`.
+     */
+    public function isForbidden(): bool
+    {
+        return $this->statusCode() === 403;
     }
 
     /**

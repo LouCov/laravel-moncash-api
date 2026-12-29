@@ -7,12 +7,11 @@ use LouCov\LaravelMonCashApi\Support\ComposerJsonEditor;
 use LouCov\LaravelMonCashApi\Support\EnvFileSynchronizer;
 
 /**
- * Manual uninstall command.
+ * Explicit opt-in uninstall command.
  *
- * Run this before `composer remove loucov/laravel-moncash-api` if you want
- * to trigger cleanup explicitly. Under normal circumstances the cleanup runs
- * automatically via the pre-package-uninstall Composer hook registered by
- * MoncashServiceProvider during package discovery.
+ * `composer remove loucov/laravel-moncash-api` preserves your published
+ * config and `.env` variables. Run this command beforehand only if you
+ * intentionally want to remove them (along with any legacy Composer hook).
  */
 class UninstallCommand extends Command
 {

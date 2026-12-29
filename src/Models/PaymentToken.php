@@ -83,7 +83,8 @@ final class PaymentToken
     public function ttlSeconds(): ?int
     {
         try {
-            return (int) $this->createdAt()->diffInSeconds($this->expiredAt(), absolute: false);
+            return (int) $this->parse($this->created, 'created', 'UTC')
+                ->diffInSeconds($this->parse($this->expired, 'expired', 'UTC'), absolute: false);
         } catch (Throwable) {
             return null;
         }
@@ -133,14 +134,16 @@ final class PaymentToken
         ];
     }
 
-    private function parse(string $value, string $field): Carbon
+    private function parse(string $value, string $field, ?string $timezone = null): Carbon
     {
         if (trim($value) === '') {
             throw new InvalidArgumentException("Payment token `$field` date is missing.");
         }
 
+        $tz = $timezone ?? $this->timezone;
+
         try {
-            $date = Carbon::createFromFormat(self::DATE_FORMAT, $value, $this->timezone);
+            $date = Carbon::createFromFormat(self::DATE_FORMAT, $value, $tz);
             if ($date instanceof Carbon) {
                 return $date;
             }
@@ -149,7 +152,7 @@ final class PaymentToken
         }
 
         try {
-            return Carbon::parse($value, $this->timezone);
+            return Carbon::parse($value, $tz);
         } catch (Throwable $e) {
             throw new InvalidArgumentException("Payment token `$field` date is invalid: $value", previous: $e);
         }

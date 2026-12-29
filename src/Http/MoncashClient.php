@@ -2,6 +2,7 @@
 
 namespace LouCov\LaravelMonCashApi\Http;
 
+use Closure;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory as HttpFactory;
@@ -19,11 +20,18 @@ use Throwable;
 /**
  * Thin HTTP client that authenticates requests against the MonCash gateway.
  *
- * - On `401` the cached access token is discarded and the request is sent
- *   once more with a fresh token.
- * - Transient failures are retried only for idempotent endpoints (see
- *   RequestBuilder / RetryPolicy).
- * - Error contexts are sanitized (see ResponseContext).
+ * - On `401` (expired/revoked bearer token, rejected at the OAuth filter
+ *   before any gateway action executes), the rejected token is evicted only
+ *   if it is still the cached one and the request is sent once more with a
+ *   fresh token.
+ * - Transient network / `5xx` / `429` failures are retried ONLY for
+ *   idempotent endpoints (see RequestBuilder / RetryPolicy), and every
+ *   exception raised on a non-idempotent endpoint reports
+ *   `isRetryable() === false`.
+ * - Optional domain `$validator` runs before `MoncashRequestSucceeded` is
+ *   dispatched so malformed HTTP 200 payloads emit `MoncashRequestFailed`.
+ * - Listener exceptions are isolated so observability failures can never
+ *   mask the outcome of a payment or transfer.
  */
 class MoncashClient
 {
@@ -37,25 +45,40 @@ class MoncashClient
 
     /**
      * POST JSON to an API path (from the `paths` config key) and return the
-     * decoded response body. Throws on any non-success status.
+     * decoded response body. Throws on any non-success status or failed
+     * domain validation.
      *
-     * @param  array<string, mixed> $payload
+     * @param  array<string, mixed>                      $payload
+     * @param  (Closure(array<string, mixed>): void)|null $validator
+     * @param  array<string, mixed>                      $errorContext
      * @return array<string, mixed>
      */
-    public function post(string $pathKey, array $payload): array
-    {
-        $url = $this->config->apiBaseUrl() . $this->config->path($pathKey);
+    public function post(
+        string $pathKey,
+        array $payload,
+        ?Closure $validator = null,
+        array $errorContext = [],
+    ): array {
+        $url = '';
+        $requestSent = false;
         $startedAt = hrtime(true);
 
         try {
+            $url = $this->config->apiBaseUrl() . $this->config->path($pathKey);
             $this->config->assertEnvironmentIsAllowed();
 
-            $response = $this->send($pathKey, $url, $payload, $this->auth->getAccessToken());
+            $token = $this->auth->getAccessToken();
+            $requestSent = true;
+            $response = $this->send($pathKey, $url, $payload, $token);
 
-            // The token was revoked or expired: drop it and retry exactly once.
+            // The token was revoked or expired before the gateway executed the
+            // request (RFC 9110 §15.5.2): evict it only if another worker has
+            // not already refreshed it, then replay once with a fresh token.
             if ($response->status() === 401) {
-                $this->auth->forgetAccessToken();
-                $response = $this->send($pathKey, $url, $payload, $this->auth->getAccessToken());
+                $requestSent = false;
+                $freshToken = $this->auth->refreshAccessTokenIfMatches($token);
+                $requestSent = true;
+                $response = $this->send($pathKey, $url, $payload, $freshToken);
             }
 
             if (!$response->successful()) {
@@ -75,7 +98,31 @@ class MoncashClient
                     context: ResponseContext::fromResponse($response),
                 );
             }
+
+            if ($validator !== null) {
+                try {
+                    $validator($data);
+                } catch (MoncashException $e) {
+                    if ($e->statusCode() === null) {
+                        throw new MoncashRequestException(
+                            $e->getMessage(),
+                            code: $response->status(),
+                            context: $e->context(),
+                        );
+                    }
+
+                    throw $e;
+                }
+            }
         } catch (MoncashException $e) {
+            if ($errorContext !== []) {
+                $e->withContext($errorContext);
+            }
+
+            if (!$this->config->isIdempotent($pathKey) && $requestSent) {
+                $e->markNonRetryable();
+            }
+
             $this->dispatch(new MoncashRequestFailed(
                 $pathKey, $url, $e->statusCode(), self::elapsedMs($startedAt), $this->config->isSandbox(), $e,
             ));
@@ -106,30 +153,42 @@ class MoncashClient
     /**
      * @param array<string, mixed> $payload
      */
-    private function send(string $pathKey, string $url, array $payload, string $token): Response
-    {
+    private function send(
+        string $pathKey,
+        string $url,
+        array $payload,
+        #[\SensitiveParameter] string $token,
+    ): Response {
         try {
             return RequestBuilder::for($this->http, $this->config, $pathKey)
                 ->withToken($token)
                 ->asJson()
                 ->post($url, $payload);
         } catch (ConnectionException $e) {
+            // Do not attach the underlying Guzzle exception as `$previous`,
+            // as its request object may hold the Authorization Bearer header.
             throw new MoncashConnectionException(
-                "Unable to reach MonCash endpoint `$url`: " . $e->getMessage(),
-                previous: $e,
+                "Unable to reach MonCash endpoint `$url`: " . ResponseContext::sanitizeText($e->getMessage()),
+                retryable: $this->config->isIdempotent($pathKey),
             );
         } catch (Throwable $e) {
             throw new MoncashRequestException(
-                "Unexpected error while calling MonCash endpoint `$url`: " . $e->getMessage(),
-                previous: $e,
+                "Unexpected error while calling MonCash endpoint `$url`: " . ResponseContext::sanitizeText($e->getMessage()),
             );
         }
     }
 
     private function dispatch(object $event): void
     {
-        if ($this->events !== null && $this->config->eventsEnabled()) {
+        if ($this->events === null || !$this->config->eventsEnabled()) {
+            return;
+        }
+
+        try {
             $this->events->dispatch($event);
+        } catch (Throwable) {
+            // Observability listener failures must never mask a completed
+            // payment/transfer or replace the original MoncashException.
         }
     }
 

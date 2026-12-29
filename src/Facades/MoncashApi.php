@@ -11,10 +11,10 @@ use LouCov\LaravelMonCashApi\Responses\TransferResponse;
 use LouCov\LaravelMonCashApi\Testing\MoncashFake;
 
 /**
- * @method static PaymentResponse     payment(int $amount, string $orderId)
+ * @method static PaymentResponse     payment(mixed $amount, string $orderId)
  * @method static TransactionResponse paymentDetailsByTransactionId(string $transactionId)
  * @method static TransactionResponse paymentDetailsByOrderId(string $orderId)
- * @method static TransferResponse    transfer(int $amount, string $receiver, string $desc = '')
+ * @method static TransferResponse    transfer(mixed $amount, string $receiver, string $desc = '', ?string $reference = null)
  *
  * @see MoncashApiService
  * @see MoncashFake

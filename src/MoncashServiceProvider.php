@@ -14,7 +14,6 @@ use LouCov\LaravelMonCashApi\Http\MoncashClient;
 use LouCov\LaravelMonCashApi\Services\PaymentService;
 use LouCov\LaravelMonCashApi\Services\TransactionService;
 use LouCov\LaravelMonCashApi\Services\TransferService;
-use LouCov\LaravelMonCashApi\Support\ComposerJsonEditor;
 use LouCov\LaravelMonCashApi\Support\Config;
 use LouCov\LaravelMonCashApi\Support\EnvFileSynchronizer;
 use Throwable;
@@ -96,7 +95,6 @@ class MoncashServiceProvider extends ServiceProvider
         if ($this->isPackageDiscoveryRun()) {
             $this->publishConfigIfAbsent();
             $this->syncEnvironmentFile();
-            $this->registerComposerUninstallHook();
         }
     }
 
@@ -143,20 +141,6 @@ class MoncashServiceProvider extends ServiceProvider
         }
 
         return false;
-    }
-
-    /**
-     * Inject a pre-package-uninstall Composer script into the host's
-     * composer.json so that `composer remove` triggers automatic cleanup.
-     * Idempotent — already-registered entries are never duplicated.
-     */
-    private function registerComposerUninstallHook(): void
-    {
-        try {
-            ComposerJsonEditor::registerUninstallHook($this->app->basePath());
-        } catch (Throwable) {
-            // Never break `package:discover` on a file-write error.
-        }
     }
 
     private function publishConfigIfAbsent(): void
