@@ -3,14 +3,20 @@
 namespace LouCov\LaravelMonCashApi\Models;
 
 use Carbon\Carbon;
+use Carbon\CarbonImmutable;
+use DateTimeInterface;
 use InvalidArgumentException;
+use Throwable;
 
 /**
  * Immutable DTO representing the `payment_token` object returned by the
  * MonCash CreatePayment endpoint.
  *
- * Dates are stored as raw strings (e.g. "2019-05-24 12:46:55:107") and
- * exposed as Carbon instances via `createdAt()` / `expiredAt()`.
+ * Dates are stored as raw strings (e.g. "2019-05-24 12:46:55:107") without
+ * timezone information. To avoid any timezone mismatch between the gateway
+ * and the application, the effective expiry (`expiresAt()`, `isExpired()`,
+ * `secondsUntilExpiry()`) is computed from the token lifetime
+ * (`expired - created`) counted from the moment the response was received.
  */
 final class PaymentToken
 {
@@ -20,14 +26,20 @@ final class PaymentToken
      */
     private const DATE_FORMAT = 'Y-m-d H:i:s:v';
 
+    public readonly ?CarbonImmutable $receivedAt;
+
     public function __construct(
         public readonly string $token,
         public readonly string $created,
         public readonly string $expired,
+        ?DateTimeInterface $receivedAt = null,
+        public readonly ?string $timezone = null,
     ) {
         if (trim($token) === '') {
             throw new InvalidArgumentException('Payment token cannot be empty.');
         }
+
+        $this->receivedAt = $receivedAt !== null ? CarbonImmutable::instance($receivedAt) : null;
     }
 
     /**
@@ -35,39 +47,70 @@ final class PaymentToken
      *
      * @param array<string, mixed> $data
      */
-    public static function fromArray(array $data): self
+    public static function fromArray(array $data, ?DateTimeInterface $receivedAt = null, ?string $timezone = null): self
     {
         return new self(
-            token:   (string) ($data['token']   ?? ''),
-            created: (string) ($data['created'] ?? ''),
-            expired: (string) ($data['expired'] ?? ''),
+            token:      (string) ($data['token']   ?? ''),
+            created:    (string) ($data['created'] ?? ''),
+            expired:    (string) ($data['expired'] ?? ''),
+            receivedAt: $receivedAt,
+            timezone:   $timezone,
         );
     }
 
     /**
-     * Creation date as a Carbon instance.
+     * Creation date as returned by the gateway (interpreted in the gateway
+     * timezone, or the application timezone when none is configured).
      */
     public function createdAt(): Carbon
     {
-        return Carbon::createFromFormat(self::DATE_FORMAT, $this->created)
-            ?? Carbon::parse($this->created);
+        return $this->parse($this->created, 'created');
     }
 
     /**
-     * Expiration date as a Carbon instance.
+     * Expiration date as returned by the gateway (interpreted in the gateway
+     * timezone, or the application timezone when none is configured).
      */
     public function expiredAt(): Carbon
     {
-        return Carbon::createFromFormat(self::DATE_FORMAT, $this->expired)
-            ?? Carbon::parse($this->expired);
+        return $this->parse($this->expired, 'expired');
     }
 
     /**
-     * Whether the token is already past its expiration date.
+     * Token lifetime in seconds (expired - created), independent of any
+     * timezone. Null when the dates are missing or unparsable.
      */
-    public function isExpired(): bool
+    public function ttlSeconds(): ?int
     {
-        return $this->expiredAt()->isPast();
+        try {
+            return (int) $this->createdAt()->diffInSeconds($this->expiredAt(), absolute: false);
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Effective expiry in the application clock: receivedAt + lifetime when
+     * known, otherwise the raw gateway expiry date.
+     */
+    public function expiresAt(): Carbon
+    {
+        $ttl = $this->ttlSeconds();
+
+        if ($this->receivedAt !== null && $ttl !== null) {
+            return Carbon::instance($this->receivedAt)->addSeconds($ttl);
+        }
+
+        return $this->expiredAt();
+    }
+
+    /**
+     * Whether the token is expired, or will expire within `$leewaySeconds`
+     * (use a leeway before redirecting a customer to the hosted page).
+     */
+    public function isExpired(int $leewaySeconds = 0): bool
+    {
+        return $this->secondsUntilExpiry() <= max(0, $leewaySeconds);
     }
 
     /**
@@ -75,7 +118,7 @@ final class PaymentToken
      */
     public function secondsUntilExpiry(): int
     {
-        return (int) now()->diffInSeconds($this->expiredAt(), absolute: false);
+        return (int) Carbon::now()->diffInSeconds($this->expiresAt(), absolute: false);
     }
 
     /**
@@ -88,5 +131,27 @@ final class PaymentToken
             'created' => $this->created,
             'expired' => $this->expired,
         ];
+    }
+
+    private function parse(string $value, string $field): Carbon
+    {
+        if (trim($value) === '') {
+            throw new InvalidArgumentException("Payment token `$field` date is missing.");
+        }
+
+        try {
+            $date = Carbon::createFromFormat(self::DATE_FORMAT, $value, $this->timezone);
+            if ($date instanceof Carbon) {
+                return $date;
+            }
+        } catch (Throwable) {
+            // Fall back to a lenient parse below.
+        }
+
+        try {
+            return Carbon::parse($value, $this->timezone);
+        } catch (Throwable $e) {
+            throw new InvalidArgumentException("Payment token `$field` date is invalid: $value", previous: $e);
+        }
     }
 }

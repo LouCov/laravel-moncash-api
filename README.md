@@ -1,4 +1,3 @@
-
 <p align="center">
     <img src="https://raw.githubusercontent.com/LouCov/laravel-moncash-api/dev/.github/assets/logo.png" alt="loucov"/>
 </p>
@@ -7,8 +6,18 @@
 # Laravel MonCash API
 
 A Laravel package to integrate the Digicel Haiti **MonCash** payment gateway:
-create payments, look up transactions, and send transfers — all behind a
-clean, injectable API.
+create payments, verify callbacks/webhooks, look up transactions, and send
+transfers — behind a clean, testable API.
+
+
+## Highlights
+
+- **Short-lived OAuth token cache (`~59s`)** — respects `expires_in` minus a safety buffer, uses an anti-stampede cache lock, and automatically invalidates + refreshes the token on `401`.
+- **Safe HTTP retry policy** — retries transient failures (`ConnectionException`, `408`, `429`, `500`, `502`, `503`, `504`) **only** on idempotent endpoints (`oauth`, `retrieve_transaction`, `retrieve_order`). `CreatePayment` and `Transfert` are never retried automatically, preventing duplicate sessions or double payouts.
+- **Timezone-safe `PaymentToken` expiry** — computes effective expiration from the token lifetime (`expired - created`) anchored on the response receipt time, with configurable redirect leeway (`isExpired(60)`).
+- **Strict HTG verification helpers** — refuses fractional gourde amounts instead of silently truncating them, validates callback identifiers, and provides `$tx->matches($orderId, $amount, $transactionId)`.
+- **Sanitized error diagnostics & events** — redacts secrets in `context()`, preserves a clean `body_excerpt` when MonCash returns non-JSON HTML `500` pages, and dispatches Laravel events for observability.
+- **First-class testing & health check** — `MoncashGateway` contract, `MoncashApi::fake()` in-memory fake with assertions, and `php artisan moncash:health`.
 
 
 ## Installation
@@ -24,7 +33,7 @@ manual registration is needed.
 that Laravel runs after every `composer install` / `composer update`, the package:
 
 - publishes `config/moncash.php` to your application (only if it doesn't exist yet)
-- appends its environment variables to your `.env` and `.env.example` files
+- appends its core environment variables to your `.env` and `.env.example` files
 - registers a `pre-package-uninstall` Composer hook so removal is equally automatic
 
 All writes are **idempotent**, **atomic** (temp file + `rename()`), and
@@ -39,20 +48,16 @@ MONCASH_SANDBOX=true                # required — flip to `false` for live mode
 ```
 
 > `MONCASH_SANDBOX` defaults to `true` so fresh installs always point at the
-> sandbox gateway. Flipping it to `false` is an explicit decision you should
-> make before going to production.
+> sandbox gateway, and is parsed with `FILTER_VALIDATE_BOOL` so string values
+> like `"false"` or `"0"` are always handled safely.
 
-If you ever want to re-run the installer manually — for example on a fresh
-clone where `.env` was just created from `.env.example` — use:
+To re-run the installer manually (for example on a fresh clone):
 
 ```bash
 php artisan moncash:install
 ```
 
 ### Publishing the config
-
-The config is published automatically on install. To publish or re-publish it
-manually:
 
 ```bash
 # publish (skip if the file already exists)
@@ -62,7 +67,9 @@ php artisan vendor:publish --tag=moncash-config
 php artisan vendor:publish --tag=moncash-config --force
 ```
 
-### Available environment variables
+### Environment variables
+
+#### Core variables (seeded automatically)
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
@@ -70,9 +77,30 @@ php artisan vendor:publish --tag=moncash-config --force
 | `MONCASH_SECRET_KEY` | **yes** | — | OAuth client secret |
 | `MONCASH_SANDBOX` | **yes** | `true` | `true` for sandbox, `false` for live |
 | `MONCASH_BUSINESS_KEY` | no | — | Optional business key |
-| `MONCASH_HTTP_TIMEOUT` | no | `15` | HTTP timeout (seconds) |
-| `MONCASH_HTTP_RETRIES` | no | `2` | Retries on transient network failures |
+| `MONCASH_HTTP_TIMEOUT` | no | `15` | HTTP response timeout (seconds) |
+| `MONCASH_HTTP_RETRIES` | no | `2` | Additional attempts on transient failures (idempotent endpoints only) |
 | `MONCASH_HTTP_RETRY_WAIT` | no | `200` | Wait between retries (ms) |
+
+#### Optional advanced variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MONCASH_FORBID_SANDBOX_IN_PRODUCTION` | `false` | Throw if `APP_ENV=production` while `MONCASH_SANDBOX=true` |
+| `MONCASH_TOKEN_CACHE` | `true` | Cache the OAuth access token for `expires_in - 10s` |
+| `MONCASH_CACHE_STORE` | `null` | Laravel cache store for OAuth tokens (`null` = default store) |
+| `MONCASH_HTTP_CONNECT_TIMEOUT` | `5` | TCP/TLS connection timeout (seconds) |
+| `MONCASH_GATEWAY_TIMEZONE` | `null` | Timezone used by `PaymentToken::createdAt()` / `expiredAt()` |
+| `MONCASH_EVENTS` | `true` | Dispatch observability events on requests and token issuance |
+
+
+## Health Check
+
+Verify your credentials and check whether the MonCash gateway is reachable:
+
+```bash
+php artisan moncash:health
+php artisan moncash:health --json
+```
 
 
 ## Uninstallation
@@ -84,13 +112,10 @@ composer remove loucov/laravel-moncash-api
 ```
 
 Composer fires the registered `pre-package-uninstall` hook before deleting the
-vendor files. The hook:
+vendor files. The hook removes `config/moncash.php`, strips all `MONCASH_*`
+variables from `.env` and `.env.example`, and cleans up `composer.json`.
 
-1. Removes `config/moncash.php`
-2. Removes all `MONCASH_*` variables from `.env` and `.env.example`
-3. Removes itself from your `composer.json`
-
-To trigger the same cleanup manually (without removing the package), run:
+To trigger the same cleanup manually (without removing the package):
 
 ```bash
 php artisan moncash:uninstall
@@ -99,104 +124,104 @@ php artisan moncash:uninstall
 
 ## Usage
 
-You can use the package in three equivalent ways. Pick whichever fits your
-codebase best.
+You can resolve the gateway via the **contract** (recommended for testability),
+the **facade**, or the concrete `MoncashApi` class.
 
-### 1. Facade
+### 1. Dependency injection (`MoncashGateway` contract)
+
+```php
+use LouCov\LaravelMonCashApi\Contracts\MoncashGateway;
+
+public function checkout(MoncashGateway $moncash)
+{
+    $response = $moncash->payment(1000, 'ORDER-123');
+
+    return redirect()->away($response->redirectUrl);
+}
+```
+
+### 2. Facade
 
 ```php
 use LouCov\LaravelMonCashApi\Facades\MoncashApi;
 
 $response = MoncashApi::payment(1000, 'ORDER-123');
 
-return redirect($response->redirectUrl);
-```
-
-### 2. Dependency injection
-
-```php
-use LouCov\LaravelMonCashApi\MoncashApi;
-
-public function checkout(MoncashApi $moncash)
-{
-    $response = $moncash->payment(1000, 'ORDER-123');
-
-    return redirect($response->redirectUrl);
-}
+return redirect()->away($response->redirectUrl);
 ```
 
 ### 3. Container resolution
 
 ```php
-$moncash = app(\LouCov\LaravelMonCashApi\MoncashApi::class);
+$moncash = app(\LouCov\LaravelMonCashApi\Contracts\MoncashGateway::class);
 $response = $moncash->payment(1000, 'ORDER-123');
 ```
+
+---
 
 ### Available methods
 
 #### `payment(int $amount, string $orderId): PaymentResponse`
 
-Create a new payment request. Redirects the customer to the MonCash hosted
-payment page.
+Create a new payment request on MonCash. MonCash only accepts **whole HTG
+amounts** (positive integers). If your application stores decimals, validate
+them first with `Order::fromAmount($decimal, $orderId)` so fractional gourdes
+are rejected instead of silently truncated.
+
+> **One session per order:** Every call to `payment()` creates a new hosted
+> checkout token on MonCash, and MonCash provides no cancellation endpoint.
+> Persist `$payment->redirectUrl` and `$payment->paymentToken->expiresAt()` on
+> your payment record (inside a database row lock) and reuse the existing URL
+> while `!$token->isExpired(60)` instead of creating a new session on every click.
 
 ```php
 $payment = $moncash->payment(1000, 'ORDER-123');
 
-$payment->redirectUrl;      // string  — redirect the user here
-$payment->token();          // string  — the payment token (shortcut)
+$payment->redirectUrl;      // string  — redirect the customer here
+$payment->token();          // string  — shortcut to $payment->paymentToken->token
 $payment->mode;             // string  — 'sandbox' | 'live'
 $payment->path;             // string  — gateway path used
-$payment->timestamp;        // int     — Unix timestamp of the response
+$payment->timestamp;        // int     — gateway timestamp
 $payment->toArray();        // array   — structured response body
 $payment->raw;              // array   — raw API response
 ```
 
-`$payment->paymentToken` is a typed `PaymentToken` object that exposes the
-full token payload returned by the API:
+`$payment->paymentToken` is an immutable `PaymentToken` DTO:
 
 ```php
 $token = $payment->paymentToken;
 
-$token->token;                    // string  — the raw token string
-$token->created;                  // string  — creation date as returned by the API
-$token->expired;                  // string  — expiration date as returned by the API
-
-$token->createdAt();              // Carbon  — creation date
-$token->expiredAt();              // Carbon  — expiration date
-$token->isExpired();              // bool    — true if the token is past its expiry
+$token->token;                    // string  — raw token string
+$token->ttlSeconds();             // ?int    — token lifetime in seconds (timezone-independent)
+$token->expiresAt();              // Carbon  — effective expiry in the application clock
+$token->isExpired();              // bool    — true if already expired
+$token->isExpired(60);            // bool    — true if expiring within 60s (leeway before redirect)
 $token->secondsUntilExpiry();     // int     — seconds left (negative when expired)
-
+$token->createdAt();              // Carbon  — raw gateway creation date
+$token->expiredAt();              // Carbon  — raw gateway expiration date
 $token->toArray();                // array{token, created, expired}
-```
-
-Example — redirect only if the token is still valid:
-
-```php
-$payment = $moncash->payment(1000, 'ORDER-123');
-
-if ($payment->paymentToken->isExpired()) {
-    // Token already expired (edge case — tokens are valid for ~10 minutes)
-    abort(408);
-}
-
-return redirect($payment->redirectUrl);
 ```
 
 #### `paymentDetailsByTransactionId(string $transactionId): TransactionResponse`
 #### `paymentDetailsByOrderId(string $orderId): TransactionResponse`
 
-Look up a completed payment.
+Look up and verify a payment server-to-server. MonCash does **not** sign
+browser callbacks or webhooks — always fetch the transaction from MonCash and
+verify it with `matches()` before marking an order as paid:
 
 ```php
-$tx = $moncash->paymentDetailsByTransactionId('TXN-456');
-// or
-$tx = $moncash->paymentDetailsByOrderId('ORDER-123');
+$tx = $moncash->paymentDetailsByTransactionId($transactionId);
+
+if (!$tx->matches(expectedReference: $order->reference, expectedCost: $order->amount_htg, expectedTransactionId: $transactionId)) {
+    abort(422, 'Payment verification failed.');
+}
 
 $tx->transactionId();   // ?string
-$tx->reference();       // ?string
-$tx->cost();            // ?int    — amount in HTG
-$tx->message();         // ?string — gateway status message
-$tx->payer();           // ?string — payer's MonCash number
+$tx->reference();       // ?string — your orderId
+$tx->cost();            // ?int    — whole HTG (null if missing or fractional)
+$tx->message();         // ?string — e.g. 'successful'
+$tx->payer();           // ?string — payer's MonCash phone number
+$tx->isSuccessful();    // bool    — message is 'successful' and transactionId is present
 $tx->toArray();         // array
 $tx->raw;               // array   — raw API response
 ```
@@ -205,45 +230,105 @@ $tx->raw;               // array   — raw API response
 
 Send money from the business wallet to a MonCash account.
 
+> `transfer()` is **never** retried automatically: if a network timeout occurs
+> after the request was sent, check the outcome on your MonCash dashboard before
+> re-issuing the transfer to avoid sending money twice.
+
 ```php
-$transfer = $moncash->transfer(500, '509-xxxx-xxxx', 'Salary');
+$transfer = $moncash->transfer(500, '50937000000', 'Payout #42');
 
 $transfer->transactionId();  // ?string
-$transfer->amount();         // ?int    — amount transferred
+$transfer->amount();         // ?int    — whole HTG transferred
 $transfer->receiver();       // ?string — recipient's MonCash number
 $transfer->toArray();        // array
 $transfer->raw;              // array   — raw API response
 ```
 
+---
+
 ### Error handling
 
-All failures throw typed exceptions — no more mixed response shapes:
+All failures throw typed exceptions inheriting from `MoncashException`:
 
 ```php
-use LouCov\LaravelMonCashApi\Exceptions\MoncashException;
 use LouCov\LaravelMonCashApi\Exceptions\AuthenticationException;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashConnectionException;
+use LouCov\LaravelMonCashApi\Exceptions\MoncashException;
 use LouCov\LaravelMonCashApi\Exceptions\MoncashRequestException;
 
 try {
-    $response = MoncashApi::payment(1000, 'ORDER-123');
-} catch (AuthenticationException $e) {
-    // Wrong MONCASH_CLIENT_ID / MONCASH_SECRET_KEY.
-} catch (MoncashConnectionException $e) {
-    // Network / TLS / timeout error.
+    $tx = MoncashApi::paymentDetailsByOrderId('ORDER-123');
 } catch (MoncashRequestException $e) {
-    // The API returned a non-success status.
-    $e->context(); // carries the raw API response body
+    if ($e->isNotFound()) {
+        // HTTP 404 — order has not been paid on MonCash yet.
+    }
+
+    if ($e->isRetryable()) {
+        // HTTP 408 / 429 / 500 / 502 / 503 / 504 — gateway outage, retry later.
+    }
+
+    $e->statusCode(); // ?int   — HTTP status code
+    $e->context();    // array  — sanitized JSON payload or HTML `body_excerpt`
+} catch (AuthenticationException $e) {
+    // OAuth failure (`$e->isAuthError()` for 401/403 vs `$e->isRetryable()` for a 5xx outage).
+} catch (MoncashConnectionException $e) {
+    // DNS / TLS / timeout (`$e->isRetryable()` is always true).
 } catch (MoncashException $e) {
-    // Catch-all for any other MonCash package error.
+    // Base catch-all (including configuration errors).
 }
+```
+
+---
+
+### Observability Events
+
+When `moncash.events` is `true` (default), the package dispatches:
+
+- `LouCov\LaravelMonCashApi\Events\MoncashRequestSucceeded` (`$endpoint`, `$url`, `$status`, `$durationMs`, `$sandbox`)
+- `LouCov\LaravelMonCashApi\Events\MoncashRequestFailed` (`$endpoint`, `$url`, `$status`, `$durationMs`, `$sandbox`, `$exception`)
+- `LouCov\LaravelMonCashApi\Events\MoncashAccessTokenIssued` (`$sandbox`, `$expiresIn`, `$cachedForSeconds`)
+
+Credentials and access tokens are **never** included in events or exception contexts.
+
+---
+
+### Testing (`MoncashApi::fake()`)
+
+Replace both the `MoncashApi` facade and the `MoncashGateway` container binding
+with an in-memory fake:
+
+```php
+use LouCov\LaravelMonCashApi\Facades\MoncashApi;
+use LouCov\LaravelMonCashApi\Testing\MoncashFake;
+
+$fake = MoncashApi::fake();
+
+$fake->fakeTransactionByOrderId(
+    'ORDER-123',
+    MoncashFake::transactionResponse(reference: 'ORDER-123', cost: 1000, transactionId: 'TXN-999'),
+);
+
+// Exercise your application code...
+
+$fake->assertPaymentCreatedFor(1000, 'ORDER-123');
+$fake->assertOrderLookedUp('ORDER-123');
+```
+
+
+## Running Package Checks & Tests
+
+```bash
+composer check     # composer audit + PHPStan (level 8) + PHPUnit
+composer analyse   # PHPStan static analysis only
+composer test      # PHPUnit test suite only
 ```
 
 
 ## Security
 
-If you discover any security related issues, please email
-covilloocko@gmail.com instead of using the issue tracker.
+Please review our [Security Policy](SECURITY.md) for supported versions and how
+to report a vulnerability privately (via GitHub Private Vulnerability Reporting
+or by emailing covilloocko@gmail.com — never via public issues).
 
 
 ## Credits

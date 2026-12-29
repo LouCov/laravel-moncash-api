@@ -3,12 +3,15 @@
 namespace LouCov\LaravelMonCashApi\Models;
 
 use InvalidArgumentException;
+use LouCov\LaravelMonCashApi\Support\Guard;
 
 /**
  * Immutable Receiver DTO sent to the Transfert endpoint.
  */
 final class Receiver
 {
+    public const DESCRIPTION_MAX_LENGTH = 255;
+
     public function __construct(
         public readonly int $amount,
         public readonly string $receiver,
@@ -18,8 +21,10 @@ final class Receiver
             throw new InvalidArgumentException('Transfer amount must be a positive integer.');
         }
 
-        if (trim($receiver) === '') {
-            throw new InvalidArgumentException('Receiver phone number cannot be empty.');
+        Guard::identifier($receiver, 'Receiver phone number', 32);
+
+        if (mb_strlen($desc) > self::DESCRIPTION_MAX_LENGTH) {
+            throw new InvalidArgumentException('Transfer description cannot exceed ' . self::DESCRIPTION_MAX_LENGTH . ' characters.');
         }
     }
 

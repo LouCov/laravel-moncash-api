@@ -13,15 +13,44 @@ use LouCov\LaravelMonCashApi\Exceptions\MoncashException;
 final class Config
 {
     /**
+     * Endpoints that can safely be retried: they do not create anything on
+     * the gateway side.
+     */
+    private const IDEMPOTENT_PATHS = ['oauth', 'retrieve_transaction', 'retrieve_order'];
+
+    /**
      * @param array<string, mixed> $config
      */
-    public function __construct(private readonly array $config)
-    {
+    public function __construct(
+        private readonly array $config,
+        private readonly ?string $appEnvironment = null,
+    ) {
     }
 
     public function isSandbox(): bool
     {
-        return (bool) ($this->config['sandbox'] ?? true);
+        return self::toBool($this->config['sandbox'] ?? true, true);
+    }
+
+    public function environmentName(): string
+    {
+        return $this->isSandbox() ? 'sandbox' : 'live';
+    }
+
+    /**
+     * Throw when sandbox mode is used in production while the guard is on.
+     */
+    public function assertEnvironmentIsAllowed(): void
+    {
+        if (
+            self::toBool($this->config['forbid_sandbox_in_production'] ?? false, false)
+            && $this->appEnvironment === 'production'
+            && $this->isSandbox()
+        ) {
+            throw new MoncashException(
+                'MonCash sandbox mode is forbidden in production (set MONCASH_SANDBOX=false).'
+            );
+        }
     }
 
     public function clientId(): string
@@ -43,16 +72,12 @@ final class Config
 
     public function apiBaseUrl(): string
     {
-        $env = $this->isSandbox() ? 'sandbox' : 'live';
-
-        return rtrim($this->requireString("endpoints.$env.api"), '/');
+        return rtrim($this->requireString('endpoints.' . $this->environmentName() . '.api'), '/');
     }
 
     public function redirectBaseUrl(): string
     {
-        $env = $this->isSandbox() ? 'sandbox' : 'live';
-
-        return rtrim($this->requireString("endpoints.$env.redirect"), '/');
+        return rtrim($this->requireString('endpoints.' . $this->environmentName() . '.redirect'), '/');
     }
 
     public function path(string $name): string
@@ -60,19 +85,77 @@ final class Config
         return $this->requireString("paths.$name");
     }
 
-    public function httpTimeout(): int
+    public function isIdempotent(string $pathKey): bool
     {
-        return (int) ($this->config['http']['timeout'] ?? 15);
+        return in_array($pathKey, self::IDEMPOTENT_PATHS, true);
     }
 
+    public function httpConnectTimeout(): int
+    {
+        return max(1, (int) data_get($this->config, 'http.connect_timeout', 5));
+    }
+
+    public function httpTimeout(): int
+    {
+        return max(1, (int) data_get($this->config, 'http.timeout', 15));
+    }
+
+    /**
+     * Number of additional attempts after a transient failure.
+     */
     public function httpRetries(): int
     {
-        return (int) ($this->config['http']['retries'] ?? 2);
+        return max(0, (int) data_get($this->config, 'http.retries', 2));
     }
 
     public function httpRetryWait(): int
     {
-        return (int) ($this->config['http']['retry_wait'] ?? 200);
+        return max(0, (int) data_get($this->config, 'http.retry_wait', 200));
+    }
+
+    public function tokenCacheEnabled(): bool
+    {
+        return self::toBool(data_get($this->config, 'token_cache.enabled', true), true);
+    }
+
+    public function tokenCacheStore(): ?string
+    {
+        $store = data_get($this->config, 'token_cache.store');
+
+        return is_string($store) && $store !== '' ? $store : null;
+    }
+
+    public function tokenCacheTtlBuffer(): int
+    {
+        return max(0, (int) data_get($this->config, 'token_cache.ttl_buffer', 10));
+    }
+
+    public function tokenCacheLockSeconds(): int
+    {
+        return max(1, (int) data_get($this->config, 'token_cache.lock_seconds', 10));
+    }
+
+    /**
+     * Cache key isolated per environment and client id. The client id is
+     * hashed so it never appears in clear text in the cache backend.
+     */
+    public function tokenCacheKey(): string
+    {
+        $prefix = (string) data_get($this->config, 'token_cache.prefix', 'moncash:oauth_token');
+
+        return $prefix . ':' . hash('sha256', $this->environmentName() . '|' . $this->clientId());
+    }
+
+    public function gatewayTimezone(): ?string
+    {
+        $tz = $this->config['gateway_timezone'] ?? null;
+
+        return is_string($tz) && $tz !== '' ? $tz : null;
+    }
+
+    public function eventsEnabled(): bool
+    {
+        return self::toBool($this->config['events'] ?? true, true);
     }
 
     private function requireString(string $key, ?string $envHint = null): string
@@ -85,5 +168,14 @@ final class Config
         }
 
         return $value;
+    }
+
+    private static function toBool(mixed $value, bool $default): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+
+        return filter_var($value, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) ?? $default;
     }
 }

@@ -2,6 +2,8 @@
 
 namespace LouCov\LaravelMonCashApi\Responses;
 
+use LouCov\LaravelMonCashApi\Support\Guard;
+
 /**
  * Response returned by TransferService::send().
  */
@@ -26,7 +28,7 @@ final class TransferResponse
 
     public function amount(): ?int
     {
-        return isset($this->transfer['amount']) ? (int) $this->transfer['amount'] : null;
+        return Guard::wholeAmount($this->transfer['amount'] ?? null);
     }
 
     public function receiver(): ?string

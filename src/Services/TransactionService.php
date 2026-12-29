@@ -2,12 +2,16 @@
 
 namespace LouCov\LaravelMonCashApi\Services;
 
-use InvalidArgumentException;
 use LouCov\LaravelMonCashApi\Http\MoncashClient;
 use LouCov\LaravelMonCashApi\Responses\TransactionResponse;
+use LouCov\LaravelMonCashApi\Support\Guard;
 
 /**
  * Retrieves payment/transaction details from the MonCash gateway.
+ *
+ * Identifiers are validated (non-empty, bounded length, no control
+ * characters) because they frequently come from unauthenticated callback
+ * query strings.
  */
 class TransactionService
 {
@@ -17,18 +21,14 @@ class TransactionService
 
     public function findByTransactionId(string $transactionId): TransactionResponse
     {
-        if (trim($transactionId) === '') {
-            throw new InvalidArgumentException('Transaction id cannot be empty.');
-        }
+        Guard::identifier($transactionId, 'Transaction id');
 
         return $this->fetch('retrieve_transaction', ['transactionId' => $transactionId]);
     }
 
     public function findByOrderId(string $orderId): TransactionResponse
     {
-        if (trim($orderId) === '') {
-            throw new InvalidArgumentException('Order id cannot be empty.');
-        }
+        Guard::identifier($orderId, 'Order id');
 
         return $this->fetch('retrieve_order', ['orderId' => $orderId]);
     }

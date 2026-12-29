@@ -33,6 +33,21 @@ final class EnvFileSynchronizer
         ['key' => 'MONCASH_HTTP_RETRY_WAIT', 'default' => '200',   'required' => false],
     ];
 
+    /**
+     * Additional optional env variables recognised by config/moncash.php.
+     * Not seeded automatically on install, but cleaned up on uninstall.
+     *
+     * @var list<string>
+     */
+    private const EXTRA_KNOWN_KEYS = [
+        'MONCASH_FORBID_SANDBOX_IN_PRODUCTION',
+        'MONCASH_TOKEN_CACHE',
+        'MONCASH_CACHE_STORE',
+        'MONCASH_HTTP_CONNECT_TIMEOUT',
+        'MONCASH_GATEWAY_TIMEZONE',
+        'MONCASH_EVENTS',
+    ];
+
     /** @var list<string> */
     private const TARGET_FILES = ['.env', '.env.example'];
 
@@ -87,10 +102,15 @@ final class EnvFileSynchronizer
      */
     public function requiredVariables(): array
     {
-        return array_values(array_map(
-            fn (array $v) => ['key' => $v['key'], 'required' => $v['required']],
-            array_filter(self::VARIABLES, fn (array $v) => $v['required']),
-        ));
+        $required = [];
+
+        foreach (self::VARIABLES as $variable) {
+            if ($variable['required']) {
+                $required[] = ['key' => $variable['key'], 'required' => true];
+            }
+        }
+
+        return $required;
     }
 
     /**
@@ -117,7 +137,10 @@ final class EnvFileSynchronizer
                 return [];
             }
 
-            $keys    = array_map(fn (array $v) => $v['key'], self::VARIABLES);
+            $keys    = array_merge(
+                array_map(fn (array $v) => $v['key'], self::VARIABLES),
+                self::EXTRA_KNOWN_KEYS,
+            );
             $removed = [];
 
             // Split preserving \r\n and \n equally.
@@ -207,7 +230,7 @@ final class EnvFileSynchronizer
     }
 
     /**
-     * @return list<array{key: string, default: string, comment: string, required: bool}>
+     * @return list<array{key: string, default: string, required: bool}>
      */
     private function missingVariables(string $content): array
     {
@@ -224,7 +247,7 @@ final class EnvFileSynchronizer
     }
 
     /**
-     * @param list<array{key: string, default: string, comment: string, required: bool}> $variables
+     * @param list<array{key: string, default: string, required: bool}> $variables
      */
     private function appendBlock(string $content, array $variables): string
     {

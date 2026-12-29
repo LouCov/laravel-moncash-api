@@ -2,6 +2,7 @@
 
 namespace LouCov\LaravelMonCashApi;
 
+use LouCov\LaravelMonCashApi\Contracts\MoncashGateway;
 use LouCov\LaravelMonCashApi\Models\Order;
 use LouCov\LaravelMonCashApi\Models\Receiver;
 use LouCov\LaravelMonCashApi\Responses\PaymentResponse;
@@ -14,13 +15,14 @@ use LouCov\LaravelMonCashApi\Services\TransferService;
 /**
  * Public entry point for the MonCash package.
  *
- * Prefer resolving this class from the Laravel container (constructor
- * injection) or via the `MoncashApi` facade. The class is final and
- * immutable; all state lives in the underlying services.
+ * Prefer resolving the MoncashGateway contract from the Laravel container
+ * (constructor injection) or using the `MoncashApi` facade. In tests, call
+ * `MoncashApi::fake()` to replace both with an in-memory fake.
  *
  * @see \LouCov\LaravelMonCashApi\Facades\MoncashApi
+ * @see \LouCov\LaravelMonCashApi\Testing\MoncashFake
  */
-final class MoncashApi
+final class MoncashApi implements MoncashGateway
 {
     public function __construct(
         private readonly PaymentService $payments,
@@ -61,6 +63,9 @@ final class MoncashApi
 
     /**
      * Send money from the business wallet to a MonCash account.
+     *
+     * Never retried automatically: on a timeout, check the outcome before
+     * sending again to avoid a double transfer.
      *
      * @throws \LouCov\LaravelMonCashApi\Exceptions\MoncashException
      */

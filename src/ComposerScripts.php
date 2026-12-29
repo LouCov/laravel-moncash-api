@@ -133,9 +133,10 @@ final class ComposerScripts
 
     private static function stderr(string $message): void
     {
-        @fwrite(
-            defined('STDERR') ? STDERR : fopen('php://stderr', 'w'),
-            '  ' . $message . PHP_EOL,
-        );
+        $stream = defined('STDERR') ? STDERR : @fopen('php://stderr', 'w');
+
+        if (is_resource($stream)) {
+            @fwrite($stream, '  ' . $message . PHP_EOL);
+        }
     }
 }

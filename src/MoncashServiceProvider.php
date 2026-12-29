@@ -2,16 +2,20 @@
 
 namespace LouCov\LaravelMonCashApi;
 
+use Illuminate\Contracts\Cache\Factory as CacheFactory;
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\ServiceProvider;
+use LouCov\LaravelMonCashApi\Console\HealthCommand;
 use LouCov\LaravelMonCashApi\Console\InstallCommand;
 use LouCov\LaravelMonCashApi\Console\UninstallCommand;
+use LouCov\LaravelMonCashApi\Contracts\MoncashGateway;
 use LouCov\LaravelMonCashApi\Http\MoncashClient;
 use LouCov\LaravelMonCashApi\Services\PaymentService;
 use LouCov\LaravelMonCashApi\Services\TransactionService;
 use LouCov\LaravelMonCashApi\Services\TransferService;
-use LouCov\LaravelMonCashApi\Support\Config;
 use LouCov\LaravelMonCashApi\Support\ComposerJsonEditor;
+use LouCov\LaravelMonCashApi\Support\Config;
 use LouCov\LaravelMonCashApi\Support\EnvFileSynchronizer;
 use Throwable;
 
@@ -24,13 +28,17 @@ class MoncashServiceProvider extends ServiceProvider
         $this->mergeConfigFrom(self::CONFIG_PATH, 'moncash');
 
         $this->app->singleton(Config::class, function ($app) {
-            return new Config((array) $app['config']->get('moncash', []));
+            $env = $app->bound('env') ? (string) $app['env'] : null;
+
+            return new Config((array) $app['config']->get('moncash', []), $env);
         });
 
         $this->app->singleton(Authentication::class, function ($app) {
             return new Authentication(
                 $app->make(Config::class),
                 $app->make(HttpFactory::class),
+                self::resolveOptional($app, CacheFactory::class),
+                self::resolveOptional($app, Dispatcher::class),
             );
         });
 
@@ -39,6 +47,7 @@ class MoncashServiceProvider extends ServiceProvider
                 $app->make(Config::class),
                 $app->make(HttpFactory::class),
                 $app->make(Authentication::class),
+                self::resolveOptional($app, Dispatcher::class),
             );
         });
 
@@ -57,8 +66,11 @@ class MoncashServiceProvider extends ServiceProvider
             $app->make(TransactionService::class),
         ));
 
-        // Short alias used by the facade.
-        $this->app->alias(MoncashApi::class, 'moncash');
+        // `'moncash'` is the facade accessor; binding MoncashGateway through
+        // it ensures `MoncashApi::fake()` swaps both the facade and any
+        // constructor-injected MoncashGateway in a single call.
+        $this->app->singleton('moncash', fn ($app) => $app->make(MoncashApi::class));
+        $this->app->alias('moncash', MoncashGateway::class);
     }
 
     public function boot(): void
@@ -74,6 +86,7 @@ class MoncashServiceProvider extends ServiceProvider
         $this->commands([
             InstallCommand::class,
             UninstallCommand::class,
+            HealthCommand::class,
         ]);
 
         // After every `composer install` / `composer update` / `composer
@@ -84,6 +97,31 @@ class MoncashServiceProvider extends ServiceProvider
             $this->publishConfigIfAbsent();
             $this->syncEnvironmentFile();
             $this->registerComposerUninstallHook();
+        }
+    }
+
+    /**
+     * @template T of object
+     * @param  class-string<T> $abstract
+     * @return T|null
+     */
+    private static function resolveOptional(mixed $app, string $abstract): ?object
+    {
+        try {
+            $resolved = $app->make($abstract);
+
+            return $resolved instanceof $abstract ? $resolved : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    private static function writeStderr(string $message): void
+    {
+        $stream = \defined('STDERR') ? STDERR : @fopen('php://stderr', 'w');
+
+        if (\is_resource($stream)) {
+            @fwrite($stream, $message . PHP_EOL);
         }
     }
 
@@ -131,10 +169,7 @@ class MoncashServiceProvider extends ServiceProvider
 
         try {
             copy(self::CONFIG_PATH, $destination);
-            @fwrite(
-                \defined('STDERR') ? STDERR : fopen('php://stderr', 'w'),
-                '  [moncash] Published config/moncash.php' . PHP_EOL
-            );
+            self::writeStderr('  [moncash] Published config/moncash.php');
         } catch (Throwable) {
             // Never break `package:discover` on a file-write error.
         }
@@ -162,10 +197,7 @@ class MoncashServiceProvider extends ServiceProvider
             $summary[] = $file . ' (' . implode(', ', $keys) . ')';
         }
 
-        @fwrite(
-            \defined('STDERR') ? STDERR : fopen('php://stderr', 'w'),
-            '  [moncash] Seeded environment variables into ' . implode('; ', $summary) . PHP_EOL
-        );
+        self::writeStderr('  [moncash] Seeded environment variables into ' . implode('; ', $summary));
     }
 
     /**
@@ -181,6 +213,7 @@ class MoncashServiceProvider extends ServiceProvider
             TransferService::class,
             TransactionService::class,
             MoncashApi::class,
+            MoncashGateway::class,
             'moncash',
         ];
     }
